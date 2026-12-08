@@ -14,7 +14,8 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch, Mutex, Semaphore};
 
 use crate::fuzzer::{
-    AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient, MAX_WORDLIST_ENTRIES,
+    extract_marker_defaults, AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient,
+    MAX_WORDLIST_ENTRIES,
 };
 use crate::proxy::handler::{InterceptDecision, InterceptState};
 use crate::proxy::PushupHttpHandler;
@@ -294,8 +295,40 @@ async fn post_fuzzer_run(
             .into_response();
     }
     let Ok(raw) = b64_decode(&body.raw_request_b64) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid raw_request_b64" })),
+        )
+            .into_response();
     };
+    let num_markers = extract_marker_defaults(&raw).len();
+    if num_markers == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "template must contain at least one §...§ marker" })),
+        )
+            .into_response();
+    }
+    let invalid_lists = match body.mode {
+        AttackMode::Sniper => {
+            body.wordlists.is_empty() || body.wordlists[0].is_empty()
+        }
+        AttackMode::Pitchfork | AttackMode::ClusterBomb => {
+            body.wordlists.len() != num_markers || body.wordlists.iter().any(Vec::is_empty)
+        }
+    };
+    if invalid_lists {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "mode {:?} requires non-empty wordlist(s) matching {num_markers} marker(s)",
+                    body.mode
+                )
+            })),
+        )
+            .into_response();
+    }
     let engine = FuzzerEngine::new(
         st.storage.clone(),
         st.insecure,
@@ -538,7 +571,19 @@ async fn post_intercept_forward(
     if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
         return code.into_response();
     }
-    let modified_raw = body.modified_raw_b64.and_then(|s| b64_decode(&s).ok());
+    let modified_raw = match body.modified_raw_b64 {
+        Some(s) => match b64_decode(&s) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid modified_raw_b64" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     if st
         .proxy_handler
         .intercept

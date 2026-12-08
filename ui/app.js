@@ -128,9 +128,13 @@ async function loadIntercept() {
       const r = await apiFetch(`/api/intercept/${item.id}/forward`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ edited_raw_b64: b64EncodeUtf8(ta.value) }),
+        body: JSON.stringify({ modified_raw_b64: b64EncodeUtf8(ta.value) }),
       });
-      if (r.ok) loadIntercept();
+      if (r.ok) {
+        loadIntercept();
+      } else {
+        alert(`Forward failed (${r.status}): ${await r.text()}`);
+      }
     });
 
     const dropBtn = document.createElement('button');
@@ -177,19 +181,23 @@ async function connectWebSocket() {
       return;
     }
     if (msg.type === 'history_item') {
+      const d = msg.data;
+      if (!d) return;
       const q = document.getElementById('history-q').value || '';
       const host = document.getElementById('history-host').value || '';
-      if (!q && (!host || (msg.host && msg.host.includes(host)))) {
+      if (!q && (!host || (d.host && d.host.includes(host)))) {
         const tbody = document.querySelector('#history-table tbody');
-        tbody.appendChild(createHistoryRow(msg));
+        tbody.appendChild(createHistoryRow(d));
       }
     } else if (msg.type === 'intercept_pending') {
       loadIntercept();
     } else if (msg.type === 'fuzzer_progress') {
-      if (activeFuzzRunId === null || msg.run_id === activeFuzzRunId) {
+      const d = msg.data;
+      if (!d) return;
+      if (activeFuzzRunId === null || d.run_id === activeFuzzRunId) {
         document.getElementById('fuzz-status').textContent =
-          `Run #${msg.run_id}: ${msg.status} (${msg.completed}/${msg.total})`;
-        if (msg.status !== 'running') {
+          `Run #${d.run_id}: ${d.status} (${d.completed}/${d.total ?? '?'})`;
+        if (d.status !== 'running') {
           document.getElementById('btn-fuzz-cancel').disabled = true;
         }
       }
@@ -229,11 +237,23 @@ document.getElementById('btn-fuzz-start').addEventListener('click', async () => 
   const target_url = document.getElementById('fuzz-url').value;
   const mode = document.getElementById('fuzz-mode').value;
   const template = document.getElementById('fuzz-template').value;
-  const wordlistLines = document
-    .getElementById('fuzz-wordlist')
-    .value.split('\n')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const rawLines = document.getElementById('fuzz-wordlist').value.split('\n');
+  const wordlists = [];
+  let current = [];
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (trimmed === '---') {
+      if (current.length > 0) {
+        wordlists.push(current);
+        current = [];
+      }
+    } else if (trimmed.length > 0) {
+      current.push(trimmed);
+    }
+  }
+  if (current.length > 0) {
+    wordlists.push(current);
+  }
 
   const res = await apiFetch('/api/fuzzer/runs', {
     method: 'POST',
@@ -244,7 +264,7 @@ document.getElementById('btn-fuzz-start').addEventListener('click', async () => 
       raw_request_b64: b64EncodeUtf8(template),
       target_url,
       mode,
-      wordlists: [wordlistLines],
+      wordlists,
       concurrency: 16,
     }),
   });

@@ -310,8 +310,71 @@ pub fn apply_header_rules(
     *headers = rebuilt;
 }
 
+/// Maximum rewritten body output size for `Match & Replace` (4 MiB).
+pub const MATCH_REPLACE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded literal/regex replacement that aborts if output exceeds `max_bytes`.
+pub fn try_replace_capped(
+    input: &str,
+    pattern: &str,
+    replacement: &str,
+    is_regex: bool,
+    max_bytes: usize,
+) -> Option<String> {
+    if is_regex {
+        let Ok(re) = Regex::new(pattern) else {
+            return Some(input.to_owned());
+        };
+        let mut out = String::with_capacity(input.len().min(max_bytes));
+        let mut last = 0usize;
+        let mut exp = String::new();
+        for caps in re.captures_iter(input) {
+            let m = caps.get(0)?;
+            let prefix_len = m.start() - last;
+            if out.len().saturating_add(prefix_len) > max_bytes {
+                return None;
+            }
+            out.push_str(&input[last..m.start()]);
+            exp.clear();
+            caps.expand(replacement, &mut exp);
+            if out.len().saturating_add(exp.len()) > max_bytes {
+                return None;
+            }
+            out.push_str(&exp);
+            last = m.end();
+        }
+        let tail_len = input.len() - last;
+        if out.len().saturating_add(tail_len) > max_bytes {
+            return None;
+        }
+        out.push_str(&input[last..]);
+        Some(out)
+    } else {
+        if pattern.is_empty() {
+            return Some(input.to_owned());
+        }
+        let mut out = String::with_capacity(input.len().min(max_bytes));
+        let mut last = 0usize;
+        for (idx, _) in input.match_indices(pattern) {
+            let prefix_len = idx - last;
+            if out.len().saturating_add(prefix_len).saturating_add(replacement.len()) > max_bytes {
+                return None;
+            }
+            out.push_str(&input[last..idx]);
+            out.push_str(replacement);
+            last = idx + pattern.len();
+        }
+        let tail_len = input.len() - last;
+        if out.len().saturating_add(tail_len) > max_bytes {
+            return None;
+        }
+        out.push_str(&input[last..]);
+        Some(out)
+    }
+}
+
 /// Applies ordered body `Match & Replace` rules on bodies `<= 1 MB`, decoding `gzip`/`br`/`zstd`
-/// with a strict `1 MB` decompressed output cap and stripping `Content-Encoding` if rewritten.
+/// with a strict `1 MB` decompressed output cap and `4 MB` rewritten output cap.
 pub fn apply_body_rules(
     headers: &mut HeaderMap,
     body: &[u8],
@@ -350,13 +413,13 @@ pub fn apply_body_rules(
     let mut text = String::from_utf8_lossy(&decoded).into_owned();
     let orig = text.clone();
     for rule in active {
-        if rule.is_regex {
-            if let Ok(re) = Regex::new(&rule.pattern) {
-                text = re.replace_all(&text, rule.replacement.as_str()).into_owned();
-            }
-        } else {
-            text = text.replace(&rule.pattern, &rule.replacement);
-        }
+        text = try_replace_capped(
+            &text,
+            &rule.pattern,
+            &rule.replacement,
+            rule.is_regex,
+            MATCH_REPLACE_MAX_OUTPUT_BYTES,
+        )?;
     }
     if text == orig {
         return None;
@@ -724,5 +787,24 @@ mod tests {
             MatchReplaceTarget::RespBody
         )
         .is_none());
+    }
+
+    #[test]
+    fn match_replace_aborts_on_output_expansion_cap() {
+        let mut headers = HeaderMap::new();
+        // 512 KiB of 'a' where each 'a' expands to 16 bytes => 8 MiB (> 4 MiB cap)
+        let input = vec![b'a'; 512 * 1024];
+        let rules = vec![MatchReplaceRule {
+            id: 1,
+            priority: 1,
+            target: MatchReplaceTarget::RespBody,
+            pattern: "a".to_owned(),
+            replacement: "0123456789abcdef".to_owned(),
+            is_regex: false,
+            enabled: true,
+        }];
+        assert!(
+            apply_body_rules(&mut headers, &input, &rules, MatchReplaceTarget::RespBody).is_none()
+        );
     }
 }

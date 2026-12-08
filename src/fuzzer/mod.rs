@@ -24,13 +24,15 @@ pub const FUZZER_H2_STREAM_WINDOW: u32 = 1024 * 1024;
 /// Explicit HTTP/2 initial connection window size (2 MiB).
 pub const FUZZER_H2_CONN_WINDOW: u32 = 2 * 1024 * 1024;
 /// Application-wide maximum concurrent in-flight fuzzer requests across all runs.
-pub const GLOBAL_FUZZER_CONCURRENCY: usize = 256;
+pub const GLOBAL_FUZZER_CONCURRENCY: usize = 64;
 /// Maximum wordlist entries accepted per list.
 pub const MAX_WORDLIST_ENTRIES: usize = 100_000;
-/// Per-request deadline for replay and fuzzer calls.
+/// Per-request total deadline for replay and fuzzer calls.
 pub const FUZZER_REQ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum response body size buffered by `ReplayClient` (10 MiB).
+/// Maximum response body size buffered by `ReplayClient` for manual `/api/replay` (10 MiB).
 pub const FUZZER_MAX_RESP_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum response body size buffered per fuzzer attempt (1 MiB -> 64 * 1 MiB = 64 MiB ceiling).
+pub const FUZZER_FUZZ_MAX_RESP_BYTES: usize = 1024 * 1024;
 /// Byte-size cap alongside 500-row count for `fuzz_attempts` batch flushes (16 MiB).
 pub const FUZZER_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -94,7 +96,7 @@ pub struct PayloadIter {
 impl PayloadIter {
     pub fn new(mode: AttackMode, wordlists: Vec<Vec<Vec<u8>>>, defaults: Vec<Vec<u8>>) -> Self {
         let num_markers = defaults.len();
-        let pitch_len = if num_markers == 0 || wordlists.is_empty() {
+        let pitch_len = if num_markers == 0 || wordlists.len() < num_markers {
             0
         } else {
             wordlists.iter().take(num_markers).map(Vec::len).min().unwrap_or(0)
@@ -111,6 +113,27 @@ impl PayloadIter {
             pitch_len,
             cluster_indices: vec![0; num_markers],
             cluster_done,
+        }
+    }
+
+    pub fn total_attempts(&self) -> usize {
+        let num_markers = self.defaults.len();
+        if num_markers == 0 || self.wordlists.is_empty() {
+            return 0;
+        }
+        match self.mode {
+            AttackMode::Sniper => num_markers.saturating_mul(self.wordlists[0].len()),
+            AttackMode::Pitchfork => self.pitch_len,
+            AttackMode::ClusterBomb => {
+                if self.cluster_done {
+                    0
+                } else {
+                    self.wordlists
+                        .iter()
+                        .take(num_markers)
+                        .fold(1usize, |acc, w| acc.saturating_mul(w.len()))
+                }
+            }
         }
     }
 }
@@ -270,9 +293,21 @@ impl ReplayClient {
         Self { client }
     }
 
-    /// Parses raw HTTP wire bytes (binary-safe) and sends them to `target_url` with a 30 s deadline
-    /// and 10 MB response cap.
+    /// Parses raw HTTP wire bytes (binary-safe) and sends them to `target_url` with a 30 s total
+    /// deadline and 10 MB response cap.
     pub async fn send_raw(&self, target_url: &str, raw_request: &[u8]) -> Result<ReplayResponse, String> {
+        self.send_raw_capped(target_url, raw_request, FUZZER_MAX_RESP_BYTES, FUZZER_REQ_TIMEOUT)
+            .await
+    }
+
+    /// Parses raw HTTP wire bytes and sends them with an explicit total deadline and response cap.
+    pub async fn send_raw_capped(
+        &self,
+        target_url: &str,
+        raw_request: &[u8],
+        max_resp_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ReplayResponse, String> {
         let (head_bytes, body_bytes) = if let Some(p) = find_bytes(raw_request, b"\r\n\r\n") {
             (&raw_request[..p], &raw_request[p + 4..])
         } else if let Some(p) = find_bytes(raw_request, b"\n\n") {
@@ -315,40 +350,37 @@ impl ReplayClient {
             .map_err(|e| e.to_string())?;
 
         let start = Instant::now();
-        let resp = tokio::time::timeout(FUZZER_REQ_TIMEOUT, self.client.request(req))
-            .await
-            .map_err(|_| "request timed out after 30s".to_owned())?
-            .map_err(|e| e.to_string())?;
+        let client = self.client.clone();
+        tokio::time::timeout(timeout, async move {
+            let resp = client.request(req).await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
+                .collect();
 
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
-            .collect();
-
-        let mut body_stream = resp.into_body();
-        let mut collected = Vec::new();
-        while let Some(res) = tokio::time::timeout(FUZZER_REQ_TIMEOUT, body_stream.frame())
-            .await
-            .map_err(|_| "response body timed out".to_owned())?
-        {
-            let frame = res.map_err(|e| e.to_string())?;
-            if let Some(data) = frame.data_ref() {
-                if collected.len() + data.len() > FUZZER_MAX_RESP_BYTES {
-                    return Err("response exceeds 10 MB cap".to_owned());
+            let mut body_stream = resp.into_body();
+            let mut collected = Vec::new();
+            while let Some(res) = body_stream.frame().await {
+                let frame = res.map_err(|e| e.to_string())?;
+                if let Some(data) = frame.data_ref() {
+                    if collected.len() + data.len() > max_resp_bytes {
+                        return Err(format!("response exceeds {max_resp_bytes} byte cap"));
+                    }
+                    collected.extend_from_slice(data);
                 }
-                collected.extend_from_slice(data);
             }
-        }
-        let latency_ms = start.elapsed().as_millis() as i64;
-
-        Ok(ReplayResponse {
-            status,
-            latency_ms,
-            headers,
-            body: collected,
+            let latency_ms = start.elapsed().as_millis() as i64;
+            Ok(ReplayResponse {
+                status,
+                latency_ms,
+                headers,
+                body: collected,
+            })
         })
+        .await
+        .map_err(|_| format!("request timed out after {}s", timeout.as_secs()))?
     }
 }
 
@@ -429,6 +461,7 @@ impl FuzzerEngine {
             .map(|wl| wl.into_iter().map(String::into_bytes).collect())
             .collect();
         let mut iter = PayloadIter::new(spec.mode, wordlists_bytes, defaults);
+        let total = iter.total_attempts();
 
         let max_in_flight = spec.concurrency.clamp(1, GLOBAL_FUZZER_CONCURRENCY);
         let mut join_set: JoinSet<Option<FuzzAttemptRecord>> = JoinSet::new();
@@ -436,6 +469,7 @@ impl FuzzerEngine {
         let mut batch_bytes = 0usize;
         let mut completed = 0usize;
         let mut cancelled = *spec.cancel_rx.borrow();
+        let mut persist_failed = false;
 
         loop {
             while !cancelled && join_set.len() < max_in_flight {
@@ -464,7 +498,10 @@ impl FuzzerEngine {
                     let _permit = permit;
                     let ts_ms = crate::storage::gc::current_time_ms();
                     let payload_json = serde_json::to_string(&payload_strs).unwrap_or_default();
-                    match client.send_raw(&target, &raw).await {
+                    match client
+                        .send_raw_capped(&target, &raw, FUZZER_FUZZ_MAX_RESP_BYTES, FUZZER_REQ_TIMEOUT)
+                        .await
+                    {
                         Ok(resp) => {
                             let resp_len = resp.body.len();
                             let hash = tokio::task::spawn_blocking(move || {
@@ -511,8 +548,10 @@ impl FuzzerEngine {
                         if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
                             let to_send = std::mem::take(&mut batch);
                             batch_bytes = 0;
-                            self.storage.ingest().send_fuzz_batch(to_send).await;
-                            self.emit_progress(spec.run_id, completed, "running");
+                            if !self.storage.ingest().send_fuzz_batch(to_send).await {
+                                persist_failed = true;
+                            }
+                            self.emit_progress(spec.run_id, completed, total, "running");
                         }
                     }
                 }
@@ -523,30 +562,35 @@ impl FuzzerEngine {
             }
         }
 
-        if !batch.is_empty() {
-            self.storage.ingest().send_fuzz_batch(batch).await;
+        if !batch.is_empty() && !self.storage.ingest().send_fuzz_batch(batch).await {
+            persist_failed = true;
         }
-        let _ = self.storage.ingest().flush().await;
+        if self.storage.ingest().flush().await.is_err() {
+            persist_failed = true;
+        }
 
-        let final_status = if cancelled {
-            FuzzRunStatus::Cancelled
+        let (final_status, status_str) = if cancelled {
+            (FuzzRunStatus::Cancelled, "cancelled")
+        } else if persist_failed {
+            (FuzzRunStatus::Failed, "failed")
         } else {
-            FuzzRunStatus::Completed
+            (FuzzRunStatus::Completed, "completed")
         };
         let _ = self.update_run_status(spec.run_id, final_status);
-        self.emit_progress(
-            spec.run_id,
-            completed,
-            if cancelled { "cancelled" } else { "completed" },
-        );
+        self.emit_progress(spec.run_id, completed, total, status_str);
     }
 
-    fn emit_progress(&self, run_id: i64, completed: usize, status: &str) {
+    fn emit_progress(&self, run_id: i64, completed: usize, total: usize, status: &str) {
         if let Some(ws) = &self.ws_tx {
             let _ = ws.send(
                 serde_json::json!({
                     "type": "fuzzer_progress",
-                    "data": { "run_id": run_id, "completed": completed, "status": status }
+                    "data": {
+                        "run_id": run_id,
+                        "completed": completed,
+                        "total": total,
+                        "status": status
+                    }
                 })
                 .to_string(),
             );

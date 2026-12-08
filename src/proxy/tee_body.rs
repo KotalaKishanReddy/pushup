@@ -32,6 +32,7 @@ pub enum CapturedPayload {
 pub struct TeeCompletion {
     pub payload: CapturedPayload,
     pub is_truncated: bool,
+    pub permits: Vec<OwnedSemaphorePermit>,
 }
 
 /// Non-blocking `http_body::Body` adapter that tees `Frame::Data` into a semaphore-bounded
@@ -138,12 +139,13 @@ impl<B> TeeBody<B> {
         } else {
             CapturedPayload::Inline(std::mem::take(&mut self.buf))
         };
-        self.permits.clear();
+        let permits = std::mem::take(&mut self.permits);
 
         if let Some(cb) = self.on_complete.take() {
             cb(TeeCompletion {
                 payload,
                 is_truncated: self.is_truncated,
+                permits,
             });
         }
     }
@@ -249,5 +251,28 @@ mod tests {
         assert_eq!(metrics.tee_drops.load(Ordering::Relaxed), 1);
         let comp = result.lock().unwrap().take().unwrap();
         assert!(matches!(comp.payload, CapturedPayload::Dropped));
+    }
+
+    #[tokio::test]
+    async fn tee_body_holds_permits_until_completion_drops() {
+        let sem = Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES));
+        let metrics = Arc::new(TeeMetrics::default());
+        let result = Arc::new(Mutex::new(None));
+        let result_clone = result.clone();
+
+        let inner = BoxBody::new(
+            Full::new(Bytes::from(vec![b'z'; 4096])).map_err(|never| match never {}),
+        );
+        let tee = TeeBody::new(inner, sem.clone(), metrics, move |comp| {
+            *result_clone.lock().unwrap() = Some(comp);
+        });
+        let _ = tee.collect().await.unwrap();
+
+        assert_eq!(
+            sem.available_permits(),
+            GLOBAL_CAPTURE_BUDGET_BYTES - 4096
+        );
+        drop(result.lock().unwrap().take());
+        assert_eq!(sem.available_permits(), GLOBAL_CAPTURE_BUDGET_BYTES);
     }
 }

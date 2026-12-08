@@ -159,6 +159,45 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // Invalid modified_raw_b64 in intercept forward returns 400
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/intercept/999/forward")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"modified_raw_b64":"!!!invalid_b64!!!"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Pitchfork with mismatched wordlist count returns 400
+    let tpl_b64 = pushup::daemon::auth::b64_encode("GET /?a=§1§&b=§2§ HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes());
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/fuzzer/runs")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"t","template_req_id":null,"raw_request_b64":"{tpl_b64}","target_url":"http://127.0.0.1:1","mode":"pitchfork","wordlists":[["only_one"]],"concurrency":4}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -168,6 +207,7 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
     let upstream_addr = upstream_listener.local_addr().unwrap();
     let upstream_router = Router::new()
         .route("/hello", get(|| async { "hello_pushup_marker" }))
+        .route("/edited", get(|| async { "edited_ok_response" }))
         .route(
             "/gzip",
             get(|| async {
@@ -268,6 +308,61 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
     assert!(
         dropped_resp.contains("502 Bad Gateway"),
         "expected 502 on intercept drop, got: {dropped_resp}"
+    );
+
+    // 6. Intercept Forward with modified_raw rewrites path to /edited
+    let url2 = format!("http://{upstream_addr}/hello");
+    let req_fut2 = tokio::spawn(async move { send_proxy_http(proxy_addr, &url2).await });
+    let pending_id2 = loop {
+        let list = handler.intercept.list_pending().await;
+        if let Some(first) = list.first() {
+            break first.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    let edited_req = format!("GET http://{upstream_addr}/edited HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+    assert!(
+        handler
+            .intercept
+            .resolve(
+                &pending_id2,
+                InterceptDecision::Forward {
+                    modified_raw: Some(edited_req.into_bytes()),
+                },
+            )
+            .await
+    );
+    let edited_resp = req_fut2.await.unwrap();
+    assert!(
+        edited_resp.contains("edited_ok_response"),
+        "expected /edited response, got: {edited_resp}"
+    );
+
+    // 7. Intercept Forward with unparseable modified_raw returns 502 instead of forwarding original
+    let url3 = format!("http://{upstream_addr}/hello");
+    let req_fut3 = tokio::spawn(async move { send_proxy_http(proxy_addr, &url3).await });
+    let pending_id3 = loop {
+        let list = handler.intercept.list_pending().await;
+        if let Some(first) = list.first() {
+            break first.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert!(
+        handler
+            .intercept
+            .resolve(
+                &pending_id3,
+                InterceptDecision::Forward {
+                    modified_raw: Some(b"\xff\xfeINVALID".to_vec()),
+                },
+            )
+            .await
+    );
+    let bad_edit_resp = req_fut3.await.unwrap();
+    assert!(
+        bad_edit_resp.contains("502 Bad Gateway"),
+        "expected 502 on invalid edited HTTP, got: {bad_edit_resp}"
     );
 }
 

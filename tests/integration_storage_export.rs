@@ -143,4 +143,85 @@ fn lazy_sniper_defaults_and_binary_substitution() {
     tpl.extend_from_slice("§1§".as_bytes());
     let out = substitute_markers_and_recalc_length(&tpl, &[b"HELLO".to_vec()]);
     assert!(out.starts_with(b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n\xff\xfeHELLO"));
+
+    // Pitchfork with fewer wordlists than markers returns None without panicking
+    let mut pitch = PayloadIter::new(
+        AttackMode::Pitchfork,
+        vec![vec![b"only_one".to_vec()]],
+        vec![b"1".to_vec(), b"2".to_vec()],
+    );
+    assert!(pitch.next().is_none());
+}
+
+#[tokio::test]
+async fn scope_savepoint_rolls_back_on_duplicate_primary_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    engine
+        .ingest()
+        .replace_scope_rules(vec![ScopeRule {
+            id: 1,
+            include: true,
+            pattern: "keep.example.com".to_owned(),
+            is_regex: false,
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+
+    // Duplicate id=1 triggers UNIQUE constraint failure; savepoint must roll back DELETE
+    let err = engine
+        .ingest()
+        .replace_scope_rules(vec![
+            ScopeRule {
+                id: 1,
+                include: true,
+                pattern: "a".to_owned(),
+                is_regex: false,
+                enabled: true,
+            },
+            ScopeRule {
+                id: 1,
+                include: true,
+                pattern: "b".to_owned(),
+                is_regex: false,
+                enabled: true,
+            },
+        ])
+        .await;
+    assert!(err.is_err());
+
+    let rules = engine.load_scope_rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].pattern, "keep.example.com");
+}
+
+#[tokio::test]
+async fn replay_client_enforces_total_deadline_on_trickling_server() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+
+    let client = pushup::fuzzer::ReplayClient::new(false);
+    let url = format!("http://{addr}/slow");
+    let raw = format!("GET /slow HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let res = client
+        .send_raw_capped(
+            &url,
+            raw.as_bytes(),
+            1024 * 1024,
+            std::time::Duration::from_millis(150),
+        )
+        .await;
+    assert!(res.is_err());
 }

@@ -312,8 +312,9 @@ fn flush_batch(
     let mut rule_waiters: Vec<RuleWaiter> = Vec::new();
     let mut pending_ws_events: Vec<CaptureSummary> = Vec::new();
     let mut pending_fts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut batch_write_error: Option<String> = None;
 
-    let tx = match conn.unchecked_transaction() {
+    let mut tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(e) => {
             subtract_queued_bytes(batch, metrics);
@@ -348,53 +349,60 @@ fn flush_batch(
                 metrics
                     .queued_bytes
                     .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
-                if tx
-                    .execute(
-                        "INSERT INTO requests (
-                            ts_ms, protocol, host, method, path, status, latency_ms,
-                            req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                        params![
-                            record.ts_ms,
-                            record.protocol,
-                            record.host,
-                            record.method,
-                            record.path,
-                            record.status,
-                            record.latency_ms,
-                            record.req_headers_json,
-                            record.resp_headers_json,
-                            record.req_blob_hash,
-                            record.resp_blob_hash,
-                            record.is_truncated as i64,
-                        ],
-                    )
-                    .is_ok()
-                {
-                    let req_id = tx.last_insert_rowid();
-                    let _ = tx.execute(
-                        "INSERT INTO requests_fts (rowid, host, path, req_headers, resp_headers)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            req_id,
-                            record.host,
-                            record.path,
-                            record.req_headers_json,
-                            record.resp_headers_json.clone().unwrap_or_default(),
-                        ],
-                    );
-                    pending_ws_events.push(CaptureSummary {
-                        id: req_id,
-                        ts_ms: record.ts_ms,
-                        protocol: record.protocol,
-                        host: record.host,
-                        method: record.method,
-                        path: record.path,
-                        status: record.status,
-                        latency_ms: record.latency_ms,
-                        is_truncated: record.is_truncated,
-                        tags_json: "[]".to_owned(),
-                    });
+                match tx.execute(
+                    "INSERT INTO requests (
+                        ts_ms, protocol, host, method, path, status, latency_ms,
+                        req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        record.ts_ms,
+                        record.protocol,
+                        record.host,
+                        record.method,
+                        record.path,
+                        record.status,
+                        record.latency_ms,
+                        record.req_headers_json,
+                        record.resp_headers_json,
+                        record.req_blob_hash,
+                        record.resp_blob_hash,
+                        record.is_truncated as i64,
+                    ],
+                ) {
+                    Ok(_) => {
+                        let req_id = tx.last_insert_rowid();
+                        if tx
+                            .execute(
+                                "INSERT INTO requests_fts (rowid, host, path, req_headers, resp_headers)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![
+                                    req_id,
+                                    record.host,
+                                    record.path,
+                                    record.req_headers_json,
+                                    record.resp_headers_json.clone().unwrap_or_default(),
+                                ],
+                            )
+                            .is_err()
+                        {
+                            metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        pending_ws_events.push(CaptureSummary {
+                            id: req_id,
+                            ts_ms: record.ts_ms,
+                            protocol: record.protocol,
+                            host: record.host,
+                            method: record.method,
+                            path: record.path,
+                            status: record.status,
+                            latency_ms: record.latency_ms,
+                            is_truncated: record.is_truncated,
+                            tags_json: "[]".to_owned(),
+                        });
+                    }
+                    Err(_) => {
+                        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
 
                 if let Some(hash) = record.req_blob_hash {
@@ -410,7 +418,7 @@ fn flush_batch(
             }
             WriteCmd::FuzzBatch(attempts) => {
                 for a in attempts {
-                    let _ = tx.execute(
+                    if let Err(e) = tx.execute(
                         "INSERT INTO fuzz_attempts (
                             run_id, ts_ms, payload_json, status, resp_len, latency_ms, resp_blob_hash, error_text
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -424,7 +432,10 @@ fn flush_batch(
                             a.resp_blob_hash,
                             a.error_text,
                         ],
-                    );
+                    ) {
+                        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                        batch_write_error.get_or_insert_with(|| e.to_string());
+                    }
                     if let Some(hash) = a.resp_blob_hash {
                         register_blob(&tx, &hash, a.resp_len, a.ts_ms);
                     }
@@ -447,9 +458,10 @@ fn flush_batch(
             }
             WriteCmd::ReplaceScopeRules { rules, reply } => {
                 let res = (|| -> rusqlite::Result<()> {
-                    tx.execute("DELETE FROM scope_rules", [])?;
+                    let sp = tx.savepoint()?;
+                    sp.execute("DELETE FROM scope_rules", [])?;
                     for r in rules {
-                        tx.execute(
+                        sp.execute(
                             "INSERT INTO scope_rules (id, pattern, is_regex, include, enabled)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
                             params![
@@ -461,13 +473,15 @@ fn flush_batch(
                             ],
                         )?;
                     }
+                    sp.commit()?;
                     Ok(())
                 })();
                 rule_waiters.push((reply, res.map_err(|e| e.to_string())));
             }
             WriteCmd::ReplaceMatchReplaceRules { rules, reply } => {
                 let res = (|| -> rusqlite::Result<()> {
-                    tx.execute("DELETE FROM match_replace_rules", [])?;
+                    let sp = tx.savepoint()?;
+                    sp.execute("DELETE FROM match_replace_rules", [])?;
                     for r in rules {
                         let target_str = match r.target {
                             MatchReplaceTarget::ReqHeader => "req_header",
@@ -475,7 +489,7 @@ fn flush_batch(
                             MatchReplaceTarget::RespHeader => "resp_header",
                             MatchReplaceTarget::RespBody => "resp_body",
                         };
-                        tx.execute(
+                        sp.execute(
                             "INSERT INTO match_replace_rules (id, priority, target, pattern, replacement, is_regex, enabled)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                             params![
@@ -489,6 +503,7 @@ fn flush_batch(
                             ],
                         )?;
                     }
+                    sp.commit()?;
                     Ok(())
                 })();
                 rule_waiters.push((reply, res.map_err(|e| e.to_string())));
@@ -519,7 +534,10 @@ fn flush_batch(
                 let _ = reply.send(res);
             }
             for w in flush_waiters {
-                let _ = w.send(Ok(()));
+                let _ = w.send(match &batch_write_error {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(()),
+                });
             }
         }
         Err(e) => {

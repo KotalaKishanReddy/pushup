@@ -13,8 +13,12 @@ Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled
 
 ```bash
 docker pull ghcr.io/kotalakishanreddy/pushup:latest
-docker run --rm -p 8080:8080 -p 8081:8081 -v pushup-data:/data ghcr.io/kotalakishanreddy/pushup:latest
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 -v pushup-data:/data \
+  ghcr.io/kotalakishanreddy/pushup:latest \
+  start --bind 0.0.0.0 --allow-remote --data-dir /data
 ```
+
+> **Security note:** Always bind published Docker ports to `127.0.0.1` so the unauthenticated forward proxy (`8080`) is never exposed on public network interfaces.
 
 ### From GitHub Release Binary
 Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):

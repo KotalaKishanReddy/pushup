@@ -60,6 +60,7 @@ pub struct PushupHttpHandler {
     pub match_replace_rules: Arc<RwLock<Vec<MatchReplaceRule>>>,
     pub intercept: InterceptState,
     pub tee_semaphore: Arc<Semaphore>,
+    pub cas_persist_sem: Arc<Semaphore>,
     pub tee_metrics: Arc<TeeMetrics>,
     pub mr_budget: MatchReplaceBudget,
     pub ws_tx: broadcast::Sender<String>,
@@ -81,6 +82,7 @@ impl PushupHttpHandler {
             match_replace_rules: Arc::new(RwLock::new(initial_mr)),
             intercept: InterceptState::default(),
             tee_semaphore: Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES)),
+            cas_persist_sem: Arc::new(Semaphore::new(64)),
             tee_metrics: Arc::new(TeeMetrics::default()),
             mr_budget: MatchReplaceBudget::default(),
             ws_tx,
@@ -272,10 +274,12 @@ impl HttpHandler for PushupHttpHandler {
                             {
                                 new_req
                             } else {
-                                Request::from_parts(
-                                    parts,
-                                    bytes_and_trailers_to_hudsucker_body(buf, trailers),
-                                )
+                                self.in_flight = None;
+                                return Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .body(hudsucker::Body::from("Invalid edited HTTP request"))
+                                    .unwrap()
+                                    .into();
                             }
                         }
                         InterceptDecision::Forward { modified_raw: None } => Request::from_parts(
@@ -408,10 +412,10 @@ impl HttpHandler for PushupHttpHandler {
                             {
                                 new_res
                             } else {
-                                Response::from_parts(
-                                    parts,
-                                    bytes_and_trailers_to_hudsucker_body(buf, trailers),
-                                )
+                                return Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .body(hudsucker::Body::from("Invalid edited HTTP response"))
+                                    .unwrap();
                             }
                         }
                         InterceptDecision::Forward { modified_raw: None } => Response::from_parts(
@@ -434,13 +438,22 @@ impl HttpHandler for PushupHttpHandler {
 
         let storage = self.storage.clone();
         let sem = self.tee_semaphore.clone();
+        let cas_sem = self.cas_persist_sem.clone();
         let metrics = self.tee_metrics.clone();
+        let metrics_bg = self.tee_metrics.clone();
         let (parts, body) = res.into_parts();
         let tee = TeeBody::new(body, sem, metrics, move |resp_comp| {
+            let Ok(_cas_permit) = cas_sem.try_acquire_owned() else {
+                metrics_bg
+                    .tee_drops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            };
             let req_comp = req_info.req_body.lock().unwrap().take();
             let storage_bg = storage.clone();
             let latency_ms = req_info.started_at.elapsed().as_millis() as i64;
             tokio::task::spawn_blocking(move || {
+                let _cas_guard = _cas_permit;
                 let (req_hash, req_trunc, req_len) =
                     persist_completion_blocking(&storage_bg, req_comp);
                 let (resp_hash, resp_trunc, resp_len) =
