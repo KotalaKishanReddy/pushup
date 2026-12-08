@@ -1,10 +1,35 @@
-# `pushup` v1.0.1
+# `pushup`
 
-Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer.
+[![Release](https://img.shields.io/github/v/release/KotalaKishanReddy/pushup?color=1E6FE8&label=release)](https://github.com/KotalaKishanReddy/pushup/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3EA4D8.svg)](https://github.com/KotalaKishanReddy/pushup/blob/master/LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-0F5E7A.svg)](https://www.rust-lang.org/)
+[![GitHub Stars](https://img.shields.io/github/stars/KotalaKishanReddy/pushup?style=social)](https://github.com/KotalaKishanReddy/pushup/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/KotalaKishanReddy/pushup?color=0B2E5B)](https://github.com/KotalaKishanReddy/pushup/issues)
 
-## Quick Start
+Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer with SQLite WAL + FTS5 metadata, `BLAKE3`/Zstd content-addressed storage, and streaming Apache Parquet export.
+
+## Install
+
+### From GitHub Release Binary
+Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):
 
 ```bash
+tar -xzf pushup-v1.0.1-x86_64-unknown-linux-gnu.tar.gz
+./pushup start
+```
+
+### From Source (Cargo)
+
+```bash
+cargo install --git https://github.com/KotalaKishanReddy/pushup
+pushup start
+```
+
+### Local Build
+
+```bash
+git clone https://github.com/KotalaKishanReddy/pushup.git
+cd pushup
 cargo build --release
 ./target/release/pushup start
 ```
