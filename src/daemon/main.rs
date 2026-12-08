@@ -17,7 +17,7 @@ use pushup::proxy::{start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHan
 use pushup::storage::StorageEngine;
 
 #[derive(Parser)]
-#[command(name = "pushup", version = "1.0.3", about = "Low-memory Rust web/API security proxy & fuzzer")]
+#[command(name = "pushup", version = "1.0.4", about = "Low-memory Rust web/API security proxy & fuzzer")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -153,7 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let proxy_addr = SocketAddr::new(bind, proxy_port);
             let ui_addr = SocketAddr::new(bind, ui_port);
 
-            println!("pushup v1.0.3 started");
+            println!("pushup v1.0.4 started");
             println!("  Proxy:   http://{proxy_addr}");
             println!("  Root CA: {}", ca_crt.display());
             println!("  Web UI:  http://{ui_addr}/#bootstrap={bootstrap}");
@@ -185,10 +185,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (proxy_res, ui_res) = tokio::join!(proxy_fut, ui_fut);
             fuzz_tracker_for_shutdown
                 .wait_idle(Duration::from_secs(5))
-                .await;
+                .await?;
             handler_for_shutdown
                 .drain_cas_persists(Duration::from_secs(5))
-                .await;
+                .await?;
             storage_for_shutdown.shutdown().await?;
             proxy_res?;
             ui_res?;

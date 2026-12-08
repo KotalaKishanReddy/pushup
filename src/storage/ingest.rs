@@ -13,7 +13,7 @@ use super::{
 };
 
 /// Maximum item count in the ingestion channel.
-pub const INGEST_QUEUE_MAX_ITEMS: usize = 1024;
+pub const INGEST_QUEUE_MAX_ITEMS: usize = 4096;
 /// Maximum byte weight in the ingestion channel (32 MiB).
 pub const INGEST_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum rows committed per SQLite WAL transaction batch.
@@ -446,12 +446,12 @@ fn flush_batch(
                 }
 
                 if let Some(hash) = record.req_blob_hash {
-                    if register_blob(&tx, &hash, record.req_size_bytes, record.ts_ms) {
+                    if register_blob(&tx, &hash, record.req_size_bytes, record.ts_ms, metrics) {
                         pending_fts.push((hash, req_encoding, req_mime));
                     }
                 }
                 if let Some(hash) = record.resp_blob_hash {
-                    if register_blob(&tx, &hash, record.resp_size_bytes, record.ts_ms) {
+                    if register_blob(&tx, &hash, record.resp_size_bytes, record.ts_ms, metrics) {
                         pending_fts.push((hash, resp_encoding, resp_mime));
                     }
                 }
@@ -484,7 +484,7 @@ fn flush_batch(
                         }
                     }
                     if let Some(hash) = a.resp_blob_hash {
-                        register_blob(&tx, &hash, a.resp_len, a.ts_ms);
+                        register_blob(&tx, &hash, a.resp_len, a.ts_ms, metrics);
                     }
                 }
                 let res = match batch_err {
@@ -611,19 +611,32 @@ fn flush_batch(
     }
 }
 
-fn register_blob(conn: &Connection, hash: &str, size_bytes: usize, ts_ms: i64) -> bool {
-    let inserted = conn
-        .execute(
-            "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, ?2, ?3)",
-            params![hash, size_bytes as i64, ts_ms],
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false);
-    if !inserted {
-        let _ = conn.execute(
-            "UPDATE blobs SET created_at_ms = MAX(created_at_ms, ?2) WHERE hash = ?1",
-            params![hash, ts_ms],
-        );
+fn register_blob(
+    conn: &Connection,
+    hash: &str,
+    size_bytes: usize,
+    ts_ms: i64,
+    metrics: &IngestMetrics,
+) -> bool {
+    let inserted = match conn.execute(
+        "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, ?2, ?3)",
+        params![hash, size_bytes as i64, ts_ms],
+    ) {
+        Ok(n) => n > 0,
+        Err(_) => {
+            metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    };
+    if !inserted
+        && conn
+            .execute(
+                "UPDATE blobs SET created_at_ms = MAX(created_at_ms, ?2) WHERE hash = ?1",
+                params![hash, ts_ms],
+            )
+            .is_err()
+    {
+        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
     }
     inserted
 }

@@ -173,12 +173,22 @@ impl StorageEngine {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let db_path = data_dir.join("pushup.db");
         let cas = CasStore::open(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
 
         let init_conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
         let version: i64 = init_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 1 {
             init_conn.execute_batch(MIGRATION_001)?;

@@ -116,9 +116,27 @@ fn main() {
             sent += batch_n;
         }
 
-        drain_handler.drain_cas_persists(Duration::from_secs(10)).await;
+        drain_handler
+            .drain_cas_persists(Duration::from_secs(10))
+            .await
+            .unwrap();
         storage.ingest().flush().await.unwrap();
         let persisted_wall = wall_start.elapsed();
+
+        let tee_drops = drain_handler
+            .tee_metrics
+            .tee_drops
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ingest_drops = storage
+            .ingest()
+            .metrics()
+            .ingest_drops
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ingest_errors = storage
+            .ingest()
+            .metrics()
+            .ingest_commit_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
 
         let complete_count: i64 = storage
             .with_reader(0, |c| {
@@ -129,7 +147,10 @@ fn main() {
                 )
             })
             .unwrap();
-        assert_eq!(complete_count, TOTAL_REQS as i64);
+        assert_eq!(
+            complete_count, TOTAL_REQS as i64,
+            "incomplete captures: tee_drops={tee_drops}, ingest_drops={ingest_drops}, ingest_errors={ingest_errors}"
+        );
 
         // Verify byte-for-byte CAS body integrity against the deterministic XOF payload
         let rows: Vec<(String, String)> = storage

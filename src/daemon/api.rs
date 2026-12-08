@@ -45,16 +45,20 @@ impl FuzzTaskTracker {
         }
     }
 
-    pub async fn wait_idle(&self, timeout: Duration) {
-        let _ = tokio::time::timeout(timeout, async {
+    pub async fn wait_idle(&self, timeout: Duration) -> Result<(), String> {
+        tokio::time::timeout(timeout, async {
             loop {
+                let notified = self.done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.active.load(Ordering::SeqCst) == 0 {
                     break;
                 }
-                self.done.notified().await;
+                notified.await;
             }
         })
-        .await;
+        .await
+        .map_err(|_| "timed out waiting for active fuzzer tasks".to_owned())
     }
 }
 
@@ -691,6 +695,7 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
         "tee_drops": st.proxy_handler.tee_metrics.tee_drops.load(Ordering::Relaxed),
         "tee_truncations": st.proxy_handler.tee_metrics.tee_truncations.load(Ordering::Relaxed),
         "ingest_drops": st.storage.ingest().metrics().ingest_drops.load(Ordering::Relaxed),
+        "ingest_commit_errors": st.storage.ingest().metrics().ingest_commit_errors.load(Ordering::Relaxed),
         "fts_shed_count": st.storage.ingest().metrics().fts_shed_count.load(Ordering::Relaxed),
     }))
     .into_response()

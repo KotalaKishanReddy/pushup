@@ -94,13 +94,16 @@ impl PushupHttpHandler {
     }
 
     /// Waits up to `timeout` for all in-flight `spawn_blocking` CAS persistence tasks to finish.
-    pub async fn drain_cas_persists(&self, timeout: std::time::Duration) {
-        let _ = tokio::time::timeout(
+    pub async fn drain_cas_persists(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let _permits = tokio::time::timeout(
             timeout,
             self.cas_persist_sem
                 .acquire_many(CAS_PERSIST_CONCURRENCY as u32),
         )
-        .await;
+        .await
+        .map_err(|_| "timed out draining CAS persistence tasks".to_owned())?
+        .map_err(|_| "CAS persistence semaphore closed".to_owned())?;
+        Ok(())
     }
 }
 

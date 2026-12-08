@@ -331,3 +331,31 @@ async fn storage_shutdown_flushes_and_joins_cleanly() {
     let engine = StorageEngine::open(dir.path()).unwrap();
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gc_preserves_blob_refreshed_within_grace_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let (hash, _) = engine.cas().store_bytes(b"refresh_me").unwrap();
+    let path = engine.cas().blob_path(&hash).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+        .unwrap();
+
+    // Re-storing refreshes mtime; even if blobs row is old, file is preserved within 60s grace
+    engine.cas().store_bytes(b"refresh_me").unwrap();
+    let now = pushup::storage::gc::current_time_ms();
+    let conn = rusqlite::Connection::open(engine.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, 10, ?2)",
+        rusqlite::params![hash, now - 120_000],
+    )
+    .unwrap();
+
+    let stats = engine.run_gc(now).unwrap();
+    assert_eq!(stats.cas_files_removed, 0);
+    assert!(path.exists());
+}

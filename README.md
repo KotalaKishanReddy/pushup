@@ -24,7 +24,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 -v pushup-data:/da
 Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):
 
 ```bash
-tar -xzf pushup-v1.0.3-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf pushup-v1.0.4-x86_64-unknown-linux-gnu.tar.gz
 ./pushup start
 ```
 
@@ -54,7 +54,7 @@ cargo build --release
 * `pushup export --out <file.parquet> [--source proxy|fuzzer|all] [--body-mode preview|full|hash-only] [--data-dir <path>]`
 * `pushup gc [--data-dir <path>]`
 
-## Reproducible Benchmark (`v1.0.3`)
+## Reproducible Benchmark (`v1.0.4`)
 
 Run the in-process proxy + SQLite WAL + CAS benchmark locally:
 

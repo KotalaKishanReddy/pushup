@@ -517,7 +517,10 @@ async fn graceful_shutdown_drains_active_proxy_captures() {
 
     let _ = shutdown_tx.send(true);
     let _ = proxy_task.await.unwrap();
-    handler.drain_cas_persists(Duration::from_secs(5)).await;
+    handler
+        .drain_cas_persists(Duration::from_secs(5))
+        .await
+        .unwrap();
     storage.shutdown().await.unwrap();
     drop(handler);
     drop(storage);
