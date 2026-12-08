@@ -1,15 +1,15 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 
 use pushup::daemon::api::{build_router, AppState};
 use pushup::daemon::auth::{random_hex, AuthState};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
-use pushup::fuzzer::ReplayClient;
+use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
 use pushup::proxy::ca::PushupCa;
 use pushup::proxy::{start_proxy_server, ProxyConfig, PushupHttpHandler};
 use pushup::storage::StorageEngine;
@@ -29,6 +29,12 @@ enum Commands {
         proxy_port: u16,
         #[arg(long, default_value_t = 8081)]
         ui_port: u16,
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+        bind: IpAddr,
+        #[arg(long, default_value_t = false)]
+        allow_remote: bool,
+        #[arg(long, default_value_t = false)]
+        allow_loopback_upstream: bool,
         #[arg(long, default_value_t = false)]
         insecure: bool,
         #[arg(long)]
@@ -81,11 +87,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Start {
             proxy_port,
             ui_port,
+            bind,
+            allow_remote,
+            allow_loopback_upstream,
             insecure,
             data_dir,
         } => {
+            if !bind.is_loopback() && !allow_remote {
+                return Err(format!(
+                    "Refusing to bind non-loopback address {bind} without --allow-remote"
+                )
+                .into());
+            }
+            if !bind.is_loopback() {
+                eprintln!(
+                    "WARNING: binding to non-loopback address {bind} (--allow-remote enabled)"
+                );
+            }
+            if insecure {
+                eprintln!(
+                    "WARNING: --insecure enabled; upstream TLS certificate verification is disabled"
+                );
+            }
+
             let dir = resolve_data_dir(data_dir);
-            let storage = Arc::new(StorageEngine::open(&dir)?);
+            let (ws_tx, _) = broadcast::channel(256);
+            let storage = Arc::new(StorageEngine::open_with_ws(&dir, Some(ws_tx.clone()))?);
             let (ca_crt, _ca_key, ca) = PushupCa::load_or_create(&dir)?;
             let (auth, bootstrap) = AuthState::init(&dir, ui_port)?;
 
@@ -95,23 +122,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     proxy_port,
                     ui_port,
                     insecure_upstream_tls: insecure,
+                    allow_remote,
+                    allow_loopback_upstream,
                     instance_id,
                 },
                 storage.clone(),
+                ws_tx.clone(),
             );
 
-            let (ws_tx, _) = broadcast::channel(256);
             let state = AppState {
                 auth,
                 storage,
                 proxy_handler: handler.clone(),
-                replay_client: ReplayClient::new(),
+                replay_client: ReplayClient::new(insecure),
+                insecure,
+                global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
                 fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
                 ws_tx,
             };
 
-            let proxy_addr: SocketAddr = format!("127.0.0.1:{proxy_port}").parse()?;
-            let ui_addr: SocketAddr = format!("127.0.0.1:{ui_port}").parse()?;
+            let proxy_addr = SocketAddr::new(bind, proxy_port);
+            let ui_addr = SocketAddr::new(bind, ui_port);
 
             println!("pushup v1.0.1 started");
             println!("  Proxy:   http://{proxy_addr}");

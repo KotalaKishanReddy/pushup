@@ -9,6 +9,7 @@ COPY --from=builder /app/target/release/pushup /usr/local/bin/pushup
 LABEL org.opencontainers.image.source="https://github.com/KotalaKishanReddy/pushup"
 LABEL org.opencontainers.image.description="Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer"
 LABEL org.opencontainers.image.licenses="MIT"
+VOLUME ["/data"]
 EXPOSE 8080 8081
 ENTRYPOINT ["pushup"]
-CMD ["start"]
+CMD ["start", "--bind", "0.0.0.0", "--allow-remote", "--data-dir", "/data"]

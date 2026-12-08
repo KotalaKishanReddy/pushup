@@ -3,7 +3,7 @@
 [![Build & Publish Package](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml/badge.svg)](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/KotalaKishanReddy/pushup?color=1E6FE8&label=release)](https://github.com/KotalaKishanReddy/pushup/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3EA4D8.svg)](https://github.com/KotalaKishanReddy/pushup/blob/master/LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-0F5E7A.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.87%2B-0F5E7A.svg)](https://www.rust-lang.org/)
 
 Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer with SQLite WAL + FTS5 metadata, `BLAKE3`/Zstd content-addressed storage, and streaming Apache Parquet export.
 
@@ -13,7 +13,7 @@ Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled
 
 ```bash
 docker pull ghcr.io/kotalakishanreddy/pushup:latest
-docker run --rm -p 8080:8080 -p 8081:8081 ghcr.io/kotalakishanreddy/pushup:latest
+docker run --rm -p 8080:8080 -p 8081:8081 -v pushup-data:/data ghcr.io/kotalakishanreddy/pushup:latest
 ```
 
 ### From GitHub Release Binary
@@ -46,7 +46,7 @@ cargo build --release
 
 ## CLI Commands
 
-* `pushup start [--proxy-port 8080] [--ui-port 8081] [--insecure] [--data-dir <path>]`
+* `pushup start [--proxy-port 8080] [--ui-port 8081] [--bind 127.0.0.1] [--allow-remote] [--allow-loopback-upstream] [--insecure] [--data-dir <path>]`
 * `pushup export --out <file.parquet> [--source proxy|fuzzer|all] [--body-mode preview|full|hash-only] [--data-dir <path>]`
 * `pushup gc [--data-dir <path>]`
 
@@ -58,6 +58,8 @@ cargo build --release
 | **Port-Ready Startup Time** | `20.5 ms` | `101.7 ms` |
 | **Idle RSS** | `12.9 MB` | `209.7 MB` |
 | **Post-200-Request RSS** | `13.8 MB` | `279.9 MB` |
+
+> *Note: Local smoke measurement on Linux `x86_64` comparing idle startup and RSS after 200 proxied requests, not a full multi-hour load or feature-parity benchmark.*
 
 ## Terminology
 

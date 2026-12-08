@@ -1,39 +1,80 @@
 use std::collections::HashMap;
+use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
 use axum::Router;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http_body_util::BodyExt;
-use tokio::sync::{broadcast, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 use tower::ServiceExt;
 
 use pushup::daemon::api::{build_router, AppState};
 use pushup::daemon::auth::AuthState;
-use pushup::fuzzer::ReplayClient;
-use pushup::proxy::{ProxyConfig, PushupHttpHandler};
-use pushup::storage::StorageEngine;
+use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
+use pushup::proxy::ca::PushupCa;
+use pushup::proxy::handler::InterceptDecision;
+use pushup::proxy::{start_proxy_server, ProxyConfig, PushupHttpHandler};
+use pushup::storage::{MatchReplaceRule, MatchReplaceTarget, StorageEngine};
+
+fn free_addr() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+async fn send_proxy_http(proxy_addr: SocketAddr, target_url: &str) -> String {
+    let mut stream = loop {
+        match TcpStream::connect(proxy_addr).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(15)).await,
+        }
+    };
+    let host = target_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let req = format!("GET {target_url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 #[tokio::test]
 async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
     let (auth, code) = AuthState::init(dir.path(), 8081).unwrap();
     let handler = PushupHttpHandler::new(
         ProxyConfig {
             proxy_port: 8080,
             ui_port: 8081,
             insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: false,
             instance_id: "test-inst".to_owned(),
         },
         storage.clone(),
+        ws_tx.clone(),
     );
-    let (ws_tx, _) = broadcast::channel(16);
     let app: Router = build_router(AppState {
         auth,
         storage,
         proxy_handler: handler,
-        replay_client: ReplayClient::new(),
+        replay_client: ReplayClient::new(false),
+        insecure: false,
+        global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
         fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
         ws_tx,
     });
@@ -90,7 +131,9 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
                 .header(header::HOST, "127.0.0.1:8081")
                 .header(header::COOKIE, &cookie_kv)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"intercept_requests":true,"intercept_responses":false}"#))
+                .body(Body::from(
+                    r#"{"intercept_requests":true,"intercept_responses":false}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -108,10 +151,149 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
                 .header(header::COOKIE, &cookie_kv)
                 .header("x-csrf-token", &csrf)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"intercept_requests":true,"intercept_responses":false}"#))
+                .body(Body::from(
+                    r#"{"intercept_requests":true,"intercept_responses":false}"#,
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
+    // 1. Start local upstream HTTP server
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_router = Router::new()
+        .route("/hello", get(|| async { "hello_pushup_marker" }))
+        .route(
+            "/gzip",
+            get(|| async {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(b"secret_old_value").unwrap();
+                let gz = enc.finish().unwrap();
+                (
+                    [(header::CONTENT_ENCODING, "gzip")],
+                    gz,
+                )
+                    .into_response()
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    // 2. Start Pushup proxy server with allow_loopback_upstream = true
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(64);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "live-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx,
+    );
+    let proxy_handler = handler.clone();
+    tokio::spawn(async move {
+        let _ = start_proxy_server(proxy_addr, ca, proxy_handler).await;
+    });
+
+    // 3. Plain HTTP capture -> SQLite + FTS5
+    let raw_resp = send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/hello")).await;
+    assert!(raw_resp.contains("200 OK"), "unexpected response: {raw_resp}");
+    assert!(raw_resp.contains("hello_pushup_marker"));
+
+    let mut count = 0i64;
+    for _ in 0..40 {
+        storage.ingest().flush().await.unwrap();
+        count = storage
+            .with_reader(0, |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM blobs_fts WHERE blobs_fts MATCH 'hello_pushup_marker'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        if count == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count, 1);
+
+    // 4. Match & Replace on gzip-encoded response body
+    *handler.match_replace_rules.write().await = vec![MatchReplaceRule {
+        id: 1,
+        priority: 1,
+        target: MatchReplaceTarget::RespBody,
+        pattern: "secret_old_value".to_owned(),
+        replacement: "rewritten_new_value".to_owned(),
+        is_regex: false,
+        enabled: true,
+    }];
+    let gz_resp = send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/gzip")).await;
+    assert!(gz_resp.contains("200 OK"), "unexpected gzip response: {gz_resp}");
+    assert!(
+        gz_resp.contains("rewritten_new_value"),
+        "expected decompressed/rewritten body in: {gz_resp}"
+    );
+    handler.match_replace_rules.write().await.clear();
+
+    // 5. Intercept Drop -> 502 Bad Gateway
+    *handler.intercept.intercept_requests.write().await = true;
+    let url = format!("http://{upstream_addr}/hello");
+    let req_fut = tokio::spawn(async move { send_proxy_http(proxy_addr, &url).await });
+
+    // Wait for pending intercept item and drop it
+    let pending_id = loop {
+        let list = handler.intercept.list_pending().await;
+        if let Some(first) = list.first() {
+            break first.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert!(handler.intercept.resolve(&pending_id, InterceptDecision::Drop).await);
+    let dropped_resp = req_fut.await.unwrap();
+    assert!(
+        dropped_resp.contains("502 Bad Gateway"),
+        "expected 502 on intercept drop, got: {dropped_resp}"
+    );
+}
+
+#[tokio::test]
+async fn live_proxy_blocks_loopback_when_allow_remote_without_loopback_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: true,
+            allow_loopback_upstream: false,
+            instance_id: "ssrf-test".to_owned(),
+        },
+        storage,
+        ws_tx,
+    );
+    tokio::spawn(async move {
+        let _ = start_proxy_server(proxy_addr, ca, handler).await;
+    });
+
+    let resp = send_proxy_http(proxy_addr, "http://127.0.0.1:9999/secret").await;
+    assert!(resp.contains("403 Forbidden"), "expected 403 SSRF block, got: {resp}");
 }

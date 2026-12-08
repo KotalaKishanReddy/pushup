@@ -4,10 +4,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::cas::{extract_indexable_text, is_indexable_mime, CasStore};
-use super::{configure_connection, CaptureRecord, FuzzAttemptRecord};
+use super::{
+    configure_connection, CaptureRecord, CaptureSummary, FuzzAttemptRecord, MatchReplaceRule,
+    MatchReplaceTarget, ScopeRule,
+};
 
 /// Maximum item count in the ingestion channel.
 pub const INGEST_QUEUE_MAX_ITEMS: usize = 1024;
@@ -35,7 +38,15 @@ pub enum WriteCmd {
         blob_hash: String,
         body_text: String,
     },
-    Flush(tokio::sync::oneshot::Sender<()>),
+    ReplaceScopeRules {
+        rules: Vec<ScopeRule>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ReplaceMatchReplaceRules {
+        rules: Vec<MatchReplaceRule>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Flush(oneshot::Sender<Result<(), String>>),
     Shutdown,
 }
 
@@ -43,6 +54,7 @@ pub enum WriteCmd {
 #[derive(Debug, Default)]
 pub struct IngestMetrics {
     pub ingest_drops: AtomicU64,
+    pub ingest_commit_errors: AtomicU64,
     pub queued_bytes: AtomicU64,
     pub fts_shed_count: AtomicU64,
 }
@@ -115,12 +127,46 @@ impl IngestHandle {
         self.tx.send(WriteCmd::FuzzBatch(batch)).await.is_ok()
     }
 
-    /// Flushes all pending queued writes to SQLite.
-    pub async fn flush(&self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(WriteCmd::Flush(tx)).await.is_ok() {
-            let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx).await;
-        }
+    /// Persists the full `scope_rules` list via the single-writer actor.
+    pub async fn replace_scope_rules(&self, rules: Vec<ScopeRule>) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::ReplaceScopeRules { rules, reply: tx })
+            .await
+            .map_err(|_| "ingest channel closed".to_owned())?;
+        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx)
+            .await
+            .map_err(|_| "scope replace timed out".to_owned())?
+            .map_err(|_| "writer dropped reply".to_owned())?
+    }
+
+    /// Persists the full `match_replace_rules` list via the single-writer actor.
+    pub async fn replace_match_replace_rules(
+        &self,
+        rules: Vec<MatchReplaceRule>,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::ReplaceMatchReplaceRules { rules, reply: tx })
+            .await
+            .map_err(|_| "ingest channel closed".to_owned())?;
+        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx)
+            .await
+            .map_err(|_| "match_replace replace timed out".to_owned())?
+            .map_err(|_| "writer dropped reply".to_owned())?
+    }
+
+    /// Flushes all pending queued writes to SQLite and propagates commit errors.
+    pub async fn flush(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::Flush(tx))
+            .await
+            .map_err(|_| "ingest channel closed".to_owned())?;
+        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx)
+            .await
+            .map_err(|_| "flush timed out".to_owned())?
+            .map_err(|_| "writer dropped flush reply".to_owned())?
     }
 
     /// Returns shared ingestion metrics.
@@ -133,6 +179,7 @@ impl IngestHandle {
 pub fn spawn_ingest_actor(
     db_path: std::path::PathBuf,
     cas: CasStore,
+    ws_tx: Option<broadcast::Sender<String>>,
 ) -> rusqlite::Result<(IngestHandle, JoinHandle<()>)> {
     let conn = Connection::open(&db_path)?;
     configure_connection(&conn)?;
@@ -142,7 +189,6 @@ pub fn spawn_ingest_actor(
         mpsc::channel::<(String, Option<String>, Option<String>)>(FTS_WORKER_QUEUE_CAP);
     let metrics = Arc::new(IngestMetrics::default());
 
-    // Bounded CPU worker for out-of-band decompression & 256 KB truncation.
     let writer_tx_for_fts = tx.clone();
     let cas_for_fts = cas.clone();
     let metrics_for_fts = metrics.clone();
@@ -195,11 +241,22 @@ pub fn spawn_ingest_actor(
                 while batch.len() < WAL_BATCH_SIZE {
                     match rx.try_recv() {
                         Ok(WriteCmd::Shutdown) => {
-                            flush_batch(&conn, &mut batch, &metrics_for_writer, &fts_tx_for_writer);
+                            flush_batch(
+                                &conn,
+                                &mut batch,
+                                &metrics_for_writer,
+                                &fts_tx_for_writer,
+                                ws_tx.as_ref(),
+                            );
                             return;
                         }
                         Ok(cmd) => {
-                            let is_flush = matches!(cmd, WriteCmd::Flush(_));
+                            let is_flush = matches!(
+                                cmd,
+                                WriteCmd::Flush(_)
+                                    | WriteCmd::ReplaceScopeRules { .. }
+                                    | WriteCmd::ReplaceMatchReplaceRules { .. }
+                            );
                             batch.push(cmd);
                             if is_flush {
                                 break;
@@ -208,7 +265,13 @@ pub fn spawn_ingest_actor(
                         Err(_) => break,
                     }
                 }
-                flush_batch(&conn, &mut batch, &metrics_for_writer, &fts_tx_for_writer);
+                flush_batch(
+                    &conn,
+                    &mut batch,
+                    &metrics_for_writer,
+                    &fts_tx_for_writer,
+                    ws_tx.as_ref(),
+                );
             }
         })
         .expect("failed to spawn sqlite writer thread");
@@ -223,20 +286,51 @@ pub fn spawn_ingest_actor(
     ))
 }
 
+fn subtract_queued_bytes(batch: &[WriteCmd], metrics: &IngestMetrics) {
+    for cmd in batch {
+        if let WriteCmd::Capture { approx_bytes, .. } = cmd {
+            metrics
+                .queued_bytes
+                .fetch_sub(*approx_bytes as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 fn flush_batch(
     conn: &Connection,
     batch: &mut Vec<WriteCmd>,
     metrics: &IngestMetrics,
     fts_tx: &mpsc::Sender<(String, Option<String>, Option<String>)>,
+    ws_tx: Option<&broadcast::Sender<String>>,
 ) {
     if batch.is_empty() {
         return;
     }
-    let mut flush_waiters = Vec::new();
+
+    type RuleWaiter = (oneshot::Sender<Result<(), String>>, Result<(), String>);
+    let mut flush_waiters: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+    let mut rule_waiters: Vec<RuleWaiter> = Vec::new();
+    let mut pending_ws_events: Vec<CaptureSummary> = Vec::new();
+    let mut pending_fts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
-        Err(_) => {
-            batch.clear();
+        Err(e) => {
+            subtract_queued_bytes(batch, metrics);
+            metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+            let msg = e.to_string();
+            for cmd in batch.drain(..) {
+                match cmd {
+                    WriteCmd::Flush(w) => {
+                        let _ = w.send(Err(msg.clone()));
+                    }
+                    WriteCmd::ReplaceScopeRules { reply, .. }
+                    | WriteCmd::ReplaceMatchReplaceRules { reply, .. } => {
+                        let _ = reply.send(Err(msg.clone()));
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
     };
@@ -286,21 +380,31 @@ fn flush_batch(
                             record.host,
                             record.path,
                             record.req_headers_json,
-                            record.resp_headers_json.unwrap_or_default(),
+                            record.resp_headers_json.clone().unwrap_or_default(),
                         ],
                     );
+                    pending_ws_events.push(CaptureSummary {
+                        id: req_id,
+                        ts_ms: record.ts_ms,
+                        protocol: record.protocol,
+                        host: record.host,
+                        method: record.method,
+                        path: record.path,
+                        status: record.status,
+                        latency_ms: record.latency_ms,
+                        is_truncated: record.is_truncated,
+                        tags_json: "[]".to_owned(),
+                    });
                 }
 
                 if let Some(hash) = record.req_blob_hash {
-                    let inserted = register_blob(&tx, &hash, record.ts_ms);
-                    if inserted && fts_tx.try_send((hash, req_encoding, req_mime)).is_err() {
-                        metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                    if register_blob(&tx, &hash, record.req_size_bytes, record.ts_ms) {
+                        pending_fts.push((hash, req_encoding, req_mime));
                     }
                 }
                 if let Some(hash) = record.resp_blob_hash {
-                    let inserted = register_blob(&tx, &hash, record.ts_ms);
-                    if inserted && fts_tx.try_send((hash, resp_encoding, resp_mime)).is_err() {
-                        metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                    if register_blob(&tx, &hash, record.resp_size_bytes, record.ts_ms) {
+                        pending_fts.push((hash, resp_encoding, resp_mime));
                     }
                 }
             }
@@ -322,7 +426,7 @@ fn flush_batch(
                         ],
                     );
                     if let Some(hash) = a.resp_blob_hash {
-                        register_blob(&tx, &hash, a.ts_ms);
+                        register_blob(&tx, &hash, a.resp_len, a.ts_ms);
                     }
                 }
             }
@@ -341,21 +445,100 @@ fn flush_batch(
                     );
                 }
             }
+            WriteCmd::ReplaceScopeRules { rules, reply } => {
+                let res = (|| -> rusqlite::Result<()> {
+                    tx.execute("DELETE FROM scope_rules", [])?;
+                    for r in rules {
+                        tx.execute(
+                            "INSERT INTO scope_rules (id, pattern, is_regex, include, enabled)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                r.id,
+                                r.pattern,
+                                r.is_regex as i64,
+                                r.include as i64,
+                                r.enabled as i64
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                rule_waiters.push((reply, res.map_err(|e| e.to_string())));
+            }
+            WriteCmd::ReplaceMatchReplaceRules { rules, reply } => {
+                let res = (|| -> rusqlite::Result<()> {
+                    tx.execute("DELETE FROM match_replace_rules", [])?;
+                    for r in rules {
+                        let target_str = match r.target {
+                            MatchReplaceTarget::ReqHeader => "req_header",
+                            MatchReplaceTarget::ReqBody => "req_body",
+                            MatchReplaceTarget::RespHeader => "resp_header",
+                            MatchReplaceTarget::RespBody => "resp_body",
+                        };
+                        tx.execute(
+                            "INSERT INTO match_replace_rules (id, priority, target, pattern, replacement, is_regex, enabled)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                r.id,
+                                r.priority,
+                                target_str,
+                                r.pattern,
+                                r.replacement,
+                                r.is_regex as i64,
+                                r.enabled as i64
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                rule_waiters.push((reply, res.map_err(|e| e.to_string())));
+            }
             WriteCmd::Flush(waiter) => flush_waiters.push(waiter),
             WriteCmd::Shutdown => {}
         }
     }
 
-    let _ = tx.commit();
-    for w in flush_waiters {
-        let _ = w.send(());
+    match tx.commit() {
+        Ok(()) => {
+            for item in pending_fts {
+                if fts_tx.try_send(item).is_err() {
+                    metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if let Some(ws) = ws_tx {
+                for summary in pending_ws_events {
+                    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "type": "history_item",
+                        "data": summary,
+                    })) {
+                        let _ = ws.send(json);
+                    }
+                }
+            }
+            for (reply, res) in rule_waiters {
+                let _ = reply.send(res);
+            }
+            for w in flush_waiters {
+                let _ = w.send(Ok(()));
+            }
+        }
+        Err(e) => {
+            metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+            let msg = e.to_string();
+            for (reply, _) in rule_waiters {
+                let _ = reply.send(Err(msg.clone()));
+            }
+            for w in flush_waiters {
+                let _ = w.send(Err(msg.clone()));
+            }
+        }
     }
 }
 
-fn register_blob(conn: &Connection, hash: &str, ts_ms: i64) -> bool {
+fn register_blob(conn: &Connection, hash: &str, size_bytes: usize, ts_ms: i64) -> bool {
     conn.execute(
-        "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, 0, ?2)",
-        params![hash, ts_ms],
+        "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, ?2, ?3)",
+        params![hash, size_bytes as i64, ts_ms],
     )
     .map(|n| n > 0)
     .unwrap_or(false)

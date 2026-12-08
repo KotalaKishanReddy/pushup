@@ -1,4 +1,28 @@
 let csrfToken = '';
+let activeFuzzRunId = null;
+
+function b64EncodeUtf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function b64DecodeUtf8(b64) {
+  if (!b64) return '';
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return '';
+  }
+}
 
 async function bootstrapAuth() {
   const hash = window.location.hash || '';
@@ -34,6 +58,25 @@ document.querySelectorAll('#nav-tabs button').forEach((btn) => {
   });
 });
 
+function createHistoryRow(item) {
+  const tr = document.createElement('tr');
+  const fields = [
+    item.id,
+    item.method,
+    item.host,
+    item.path,
+    item.status ?? '-',
+    item.latency_ms,
+  ];
+  for (const val of fields) {
+    const td = document.createElement('td');
+    td.textContent = String(val);
+    tr.appendChild(td);
+  }
+  tr.addEventListener('click', () => loadHistoryDetail(item.id));
+  return tr;
+}
+
 async function loadHistory() {
   const q = encodeURIComponent(document.getElementById('history-q').value || '');
   const host = encodeURIComponent(document.getElementById('history-host').value || '');
@@ -41,12 +84,9 @@ async function loadHistory() {
   if (!res.ok) return;
   const data = await res.json();
   const tbody = document.querySelector('#history-table tbody');
-  tbody.innerHTML = '';
+  tbody.replaceChildren();
   for (const item of data.items || []) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${item.id}</td><td>${item.method}</td><td>${item.host}</td><td>${item.path}</td><td>${item.status ?? '-'}</td><td>${item.latency_ms}</td>`;
-    tr.addEventListener('click', () => loadHistoryDetail(item.id));
-    tbody.appendChild(tr);
+    tbody.appendChild(createHistoryRow(item));
   }
 }
 
@@ -56,29 +96,221 @@ async function loadHistoryDetail(id) {
   const data = await res.json();
   document.getElementById('history-req-meta').textContent = JSON.stringify(data.record, null, 2);
   const frame = document.getElementById('history-preview-frame');
-  frame.srcdoc = data.resp_body_b64 ? atob(data.resp_body_b64) : '';
+  frame.srcdoc = b64DecodeUtf8(data.resp_body_b64);
+}
+
+async function loadIntercept() {
+  const res = await apiFetch('/api/intercept');
+  if (!res.ok) return;
+  const data = await res.json();
+  document.getElementById('chk-intercept-req').checked = Boolean(data.intercept_requests);
+  document.getElementById('chk-intercept-resp').checked = Boolean(data.intercept_responses);
+
+  const list = document.getElementById('intercept-list');
+  list.replaceChildren();
+  for (const item of data.pending || []) {
+    const card = document.createElement('div');
+    card.className = 'intercept-card';
+
+    const title = document.createElement('div');
+    title.textContent = `[${item.kind}] #${item.id} ${item.method || ''} ${item.url || ''}`;
+    card.appendChild(title);
+
+    const ta = document.createElement('textarea');
+    ta.rows = 8;
+    ta.value = b64DecodeUtf8(item.raw_b64);
+    card.appendChild(ta);
+
+    const actions = document.createElement('div');
+    const fwdBtn = document.createElement('button');
+    fwdBtn.textContent = 'Forward';
+    fwdBtn.addEventListener('click', async () => {
+      const r = await apiFetch(`/api/intercept/${item.id}/forward`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ edited_raw_b64: b64EncodeUtf8(ta.value) }),
+      });
+      if (r.ok) loadIntercept();
+    });
+
+    const dropBtn = document.createElement('button');
+    dropBtn.textContent = 'Drop';
+    dropBtn.addEventListener('click', async () => {
+      const r = await apiFetch(`/api/intercept/${item.id}/drop`, { method: 'POST' });
+      if (r.ok) loadIntercept();
+    });
+
+    actions.appendChild(fwdBtn);
+    actions.appendChild(dropBtn);
+    card.appendChild(actions);
+    list.appendChild(card);
+  }
+}
+
+async function loadScope() {
+  const res = await apiFetch('/api/scope');
+  if (!res.ok) return;
+  const rules = await res.json();
+  document.getElementById('scope-json').value = JSON.stringify(rules, null, 2);
+}
+
+async function loadMatchReplace() {
+  const res = await apiFetch('/api/match-replace');
+  if (!res.ok) return;
+  const rules = await res.json();
+  document.getElementById('mr-json').value = JSON.stringify(rules, null, 2);
+}
+
+async function connectWebSocket() {
+  const res = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
+  if (!res.ok) return;
+  const { ticket } = await res.json();
+  if (!ticket) return;
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${window.location.host}/api/ws?ticket=${encodeURIComponent(ticket)}`);
+  ws.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg.type === 'history_item') {
+      const q = document.getElementById('history-q').value || '';
+      const host = document.getElementById('history-host').value || '';
+      if (!q && (!host || (msg.host && msg.host.includes(host)))) {
+        const tbody = document.querySelector('#history-table tbody');
+        tbody.appendChild(createHistoryRow(msg));
+      }
+    } else if (msg.type === 'intercept_pending') {
+      loadIntercept();
+    } else if (msg.type === 'fuzzer_progress') {
+      if (activeFuzzRunId === null || msg.run_id === activeFuzzRunId) {
+        document.getElementById('fuzz-status').textContent =
+          `Run #${msg.run_id}: ${msg.status} (${msg.completed}/${msg.total})`;
+        if (msg.status !== 'running') {
+          document.getElementById('btn-fuzz-cancel').disabled = true;
+        }
+      }
+    }
+  };
+  ws.onclose = () => {
+    setTimeout(connectWebSocket, 3000);
+  };
 }
 
 document.getElementById('btn-history-search').addEventListener('click', loadHistory);
+
 document.getElementById('btn-replay-send').addEventListener('click', async () => {
   const raw = document.getElementById('replay-raw').value;
   const target_url = document.getElementById('replay-url').value;
   const res = await apiFetch('/api/replay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target_url, raw_request_b64: btoa(raw) }),
+    body: JSON.stringify({ target_url, raw_request_b64: b64EncodeUtf8(raw) }),
   });
   document.getElementById('replay-output').textContent = await res.text();
 });
 
+document.getElementById('btn-save-intercept').addEventListener('click', async () => {
+  const intercept_requests = document.getElementById('chk-intercept-req').checked;
+  const intercept_responses = document.getElementById('chk-intercept-resp').checked;
+  const res = await apiFetch('/api/intercept/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ intercept_requests, intercept_responses }),
+  });
+  if (res.ok) loadIntercept();
+});
+
+document.getElementById('btn-fuzz-start').addEventListener('click', async () => {
+  const name = document.getElementById('fuzz-name').value || 'fuzz-run';
+  const target_url = document.getElementById('fuzz-url').value;
+  const mode = document.getElementById('fuzz-mode').value;
+  const template = document.getElementById('fuzz-template').value;
+  const wordlistLines = document
+    .getElementById('fuzz-wordlist')
+    .value.split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  const res = await apiFetch('/api/fuzzer/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name,
+      template_req_id: null,
+      raw_request_b64: b64EncodeUtf8(template),
+      target_url,
+      mode,
+      wordlists: [wordlistLines],
+      concurrency: 16,
+    }),
+  });
+  if (!res.ok) {
+    document.getElementById('fuzz-status').textContent = `Error ${res.status}: ${await res.text()}`;
+    return;
+  }
+  const data = await res.json();
+  activeFuzzRunId = data.run_id;
+  document.getElementById('btn-fuzz-cancel').disabled = false;
+  document.getElementById('fuzz-status').textContent = `Run #${activeFuzzRunId}: started`;
+});
+
+document.getElementById('btn-fuzz-cancel').addEventListener('click', async () => {
+  if (activeFuzzRunId === null) return;
+  await apiFetch(`/api/fuzzer/runs/${activeFuzzRunId}/cancel`, { method: 'POST' });
+});
+
+document.getElementById('btn-mr-save').addEventListener('click', async () => {
+  let rules;
+  try {
+    rules = JSON.parse(document.getElementById('mr-json').value);
+  } catch (e) {
+    alert(`Invalid Match & Replace JSON: ${e.message}`);
+    return;
+  }
+  const res = await apiFetch('/api/match-replace', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(rules),
+  });
+  if (!res.ok) {
+    alert(`Failed to save Match & Replace rules: ${res.status}`);
+  }
+});
+
+document.getElementById('btn-scope-save').addEventListener('click', async () => {
+  let rules;
+  try {
+    rules = JSON.parse(document.getElementById('scope-json').value);
+  } catch (e) {
+    alert(`Invalid Scope JSON: ${e.message}`);
+    return;
+  }
+  const res = await apiFetch('/api/scope', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(rules),
+  });
+  if (!res.ok) {
+    alert(`Failed to save Scope rules: ${res.status}`);
+  }
+});
+
 bootstrapAuth().then(() => {
   loadHistory();
+  loadIntercept();
+  loadScope();
+  loadMatchReplace();
+  connectWebSocket();
   setInterval(async () => {
     const res = await apiFetch('/api/metrics');
     if (res.ok) {
       const m = await res.json();
       document.getElementById('metrics-bar').textContent =
-        `Drops: ${m.tee_drops} | Trunc: ${m.tee_truncations} | CA Hits: ${m.ca_hits}`;
+        `Drops: ${m.tee_drops} | Trunc: ${m.tee_truncations} | Ingest Drops: ${m.ingest_drops} | FTS Shed: ${m.fts_shed_count}`;
     }
   }, 3000);
 });

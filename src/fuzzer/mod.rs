@@ -1,6 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -12,8 +11,10 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::task::JoinSet;
 
+use crate::proxy::handler::build_tls_client_config;
 use crate::storage::{configure_connection, FuzzAttemptRecord, FuzzRunStatus, StorageEngine};
 
 /// Maximum idle connections per host in the fuzzer client pool.
@@ -22,15 +23,27 @@ pub const FUZZER_POOL_MAX_IDLE_PER_HOST: usize = 64;
 pub const FUZZER_H2_STREAM_WINDOW: u32 = 1024 * 1024;
 /// Explicit HTTP/2 initial connection window size (2 MiB).
 pub const FUZZER_H2_CONN_WINDOW: u32 = 2 * 1024 * 1024;
+/// Application-wide maximum concurrent in-flight fuzzer requests across all runs.
+pub const GLOBAL_FUZZER_CONCURRENCY: usize = 256;
+/// Maximum wordlist entries accepted per list.
+pub const MAX_WORDLIST_ENTRIES: usize = 100_000;
+/// Per-request deadline for replay and fuzzer calls.
+pub const FUZZER_REQ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum response body size buffered by `ReplayClient` (10 MiB).
+pub const FUZZER_MAX_RESP_BYTES: usize = 10 * 1024 * 1024;
+/// Byte-size cap alongside 500-row count for `fuzz_attempts` batch flushes (16 MiB).
+pub const FUZZER_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+const MARKER_BYTES: &[u8] = "§".as_bytes(); // [0xC2, 0xA7]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttackMode {
-    /// Single payload position substituted across one wordlist.
+    /// Substitutes one marker position at a time while keeping other positions at their defaults.
     Sniper,
-    /// Multiple positions zipped in parallel across wordlists.
+    /// Zips wordlists in parallel across marker positions.
     Pitchfork,
-    /// Cartesian product across all positions and wordlists.
+    /// Lazy Cartesian product across all marker positions and wordlists.
     ClusterBomb,
 }
 
@@ -42,111 +55,193 @@ pub struct ReplayResponse {
     pub body: Vec<u8>,
 }
 
-/// Counts `§...§` marker pairs in a template.
-pub fn count_markers(template: &str) -> usize {
-    let mut count = 0;
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Extracts the default byte slices inside each `§default§` marker pair.
+pub fn extract_marker_defaults(template: &[u8]) -> Vec<Vec<u8>> {
+    let mut defaults = Vec::new();
     let mut rest = template;
-    while let Some(start) = rest.find('§') {
-        let after_start = &rest[start + '§'.len_utf8()..];
-        if let Some(end) = after_start.find('§') {
-            count += 1;
-            rest = &after_start[end + '§'.len_utf8()..];
+    while let Some(start) = find_bytes(rest, MARKER_BYTES) {
+        let after_start = &rest[start + MARKER_BYTES.len()..];
+        if let Some(end) = find_bytes(after_start, MARKER_BYTES) {
+            defaults.push(after_start[..end].to_vec());
+            rest = &after_start[end + MARKER_BYTES.len()..];
         } else {
             break;
         }
     }
-    count
+    defaults
 }
 
-/// Expands wordlists according to `AttackMode`.
-pub fn build_payload_combinations(
+/// Lazy payload iterator avoiding eager Cartesian-product materialization.
+pub struct PayloadIter {
     mode: AttackMode,
-    wordlists: &[Vec<String>],
-    num_markers: usize,
-) -> Vec<Vec<String>> {
-    if num_markers == 0 || wordlists.is_empty() {
-        return Vec::new();
-    }
-    match mode {
-        AttackMode::Sniper => {
-            let mut out = Vec::new();
-            for word in &wordlists[0] {
-                out.push(vec![word.clone(); num_markers]);
-            }
-            out
-        }
-        AttackMode::Pitchfork => {
-            let min_len = wordlists.iter().take(num_markers).map(Vec::len).min().unwrap_or(0);
-            (0..min_len)
-                .map(|i| {
-                    (0..num_markers)
-                        .map(|m| wordlists.get(m).and_then(|w| w.get(i)).cloned().unwrap_or_default())
-                        .collect()
-                })
-                .collect()
-        }
-        AttackMode::ClusterBomb => {
-            let mut acc: Vec<Vec<String>> = vec![Vec::new()];
-            for m in 0..num_markers {
-                let list = wordlists.get(m).map(Vec::as_slice).unwrap_or(&[]);
-                let mut next = Vec::with_capacity(acc.len() * list.len().max(1));
-                for prefix in &acc {
-                    for word in list {
-                        let mut row = prefix.clone();
-                        row.push(word.clone());
-                        next.push(row);
-                    }
-                }
-                acc = next;
-            }
-            acc
+    wordlists: Vec<Vec<Vec<u8>>>,
+    defaults: Vec<Vec<u8>>,
+    // Sniper state: (marker_idx, word_idx)
+    sniper_pos: usize,
+    sniper_word: usize,
+    // Pitchfork state
+    pitch_idx: usize,
+    pitch_len: usize,
+    // ClusterBomb odometer state
+    cluster_indices: Vec<usize>,
+    cluster_done: bool,
+}
+
+impl PayloadIter {
+    pub fn new(mode: AttackMode, wordlists: Vec<Vec<Vec<u8>>>, defaults: Vec<Vec<u8>>) -> Self {
+        let num_markers = defaults.len();
+        let pitch_len = if num_markers == 0 || wordlists.is_empty() {
+            0
+        } else {
+            wordlists.iter().take(num_markers).map(Vec::len).min().unwrap_or(0)
+        };
+        let cluster_done = num_markers == 0
+            || (0..num_markers).any(|m| wordlists.get(m).is_none_or(Vec::is_empty));
+        Self {
+            mode,
+            wordlists,
+            defaults,
+            sniper_pos: 0,
+            sniper_word: 0,
+            pitch_idx: 0,
+            pitch_len,
+            cluster_indices: vec![0; num_markers],
+            cluster_done,
         }
     }
 }
 
-/// Substitutes `§...§` markers sequentially and recalculates `Content-Length` if `\r\n\r\n` is present.
-pub fn substitute_markers_and_recalc_length(template: &str, payloads: &[String]) -> Vec<u8> {
-    let mut out = String::with_capacity(template.len());
+impl Iterator for PayloadIter {
+    type Item = Vec<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let num_markers = self.defaults.len();
+        if num_markers == 0 || self.wordlists.is_empty() {
+            return None;
+        }
+        match self.mode {
+            AttackMode::Sniper => {
+                let words = &self.wordlists[0];
+                if words.is_empty() || self.sniper_pos >= num_markers {
+                    return None;
+                }
+                let mut row = self.defaults.clone();
+                row[self.sniper_pos] = words[self.sniper_word].clone();
+                self.sniper_word += 1;
+                if self.sniper_word >= words.len() {
+                    self.sniper_word = 0;
+                    self.sniper_pos += 1;
+                }
+                Some(row)
+            }
+            AttackMode::Pitchfork => {
+                if self.pitch_idx >= self.pitch_len {
+                    return None;
+                }
+                let row = (0..num_markers)
+                    .map(|m| self.wordlists[m][self.pitch_idx].clone())
+                    .collect();
+                self.pitch_idx += 1;
+                Some(row)
+            }
+            AttackMode::ClusterBomb => {
+                if self.cluster_done {
+                    return None;
+                }
+                let row = (0..num_markers)
+                    .map(|m| self.wordlists[m][self.cluster_indices[m]].clone())
+                    .collect();
+
+                // Advance odometer from right to left.
+                let mut pos = num_markers;
+                while pos > 0 {
+                    pos -= 1;
+                    self.cluster_indices[pos] += 1;
+                    if self.cluster_indices[pos] < self.wordlists[pos].len() {
+                        return Some(row);
+                    }
+                    self.cluster_indices[pos] = 0;
+                }
+                self.cluster_done = true;
+                Some(row)
+            }
+        }
+    }
+}
+
+/// Binary-safe `§...§` marker substitution with `Content-Length` recalculation.
+pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(template.len());
     let mut rest = template;
     let mut idx = 0usize;
-    while let Some(start) = rest.find('§') {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + '§'.len_utf8()..];
-        if let Some(end) = after_start.find('§') {
+    while let Some(start) = find_bytes(rest, MARKER_BYTES) {
+        out.extend_from_slice(&rest[..start]);
+        let after_start = &rest[start + MARKER_BYTES.len()..];
+        if let Some(end) = find_bytes(after_start, MARKER_BYTES) {
             if let Some(val) = payloads.get(idx) {
-                out.push_str(val);
+                out.extend_from_slice(val);
             }
             idx += 1;
-            rest = &after_start[end + '§'.len_utf8()..];
+            rest = &after_start[end + MARKER_BYTES.len()..];
         } else {
-            out.push('§');
+            out.extend_from_slice(MARKER_BYTES);
             rest = after_start;
             break;
         }
     }
-    out.push_str(rest);
+    out.extend_from_slice(rest);
 
-    if let Some((head, body)) = out.split_once("\r\n\r\n") {
-        let mut rebuilt_head = String::with_capacity(head.len() + 32);
-        let mut saw_cl = false;
-        for (i, line) in head.split("\r\n").enumerate() {
-            if i > 0 {
-                rebuilt_head.push_str("\r\n");
-            }
-            if line.to_ascii_lowercase().starts_with("content-length:") {
-                rebuilt_head.push_str(&format!("Content-Length: {}", body.len()));
-                saw_cl = true;
-            } else {
-                rebuilt_head.push_str(line);
-            }
-        }
-        if !saw_cl && !body.is_empty() {
-            rebuilt_head.push_str(&format!("\r\nContent-Length: {}", body.len()));
-        }
-        format!("{rebuilt_head}\r\n\r\n{body}").into_bytes()
+    let (sep_idx, sep_len) = if let Some(p) = find_bytes(&out, b"\r\n\r\n") {
+        (Some(p), 4)
+    } else if let Some(p) = find_bytes(&out, b"\n\n") {
+        (Some(p), 2)
     } else {
-        out.into_bytes()
+        (None, 0)
+    };
+
+    let Some(pos) = sep_idx else {
+        return out;
+    };
+    let head = &out[..pos];
+    let body = &out[pos + sep_len..];
+
+    let mut rebuilt = Vec::with_capacity(out.len() + 32);
+    let mut saw_cl = false;
+    let line_sep = if sep_len == 4 { b"\r\n".as_slice() } else { b"\n".as_slice() };
+
+    let mut h_rest = head;
+    let mut first = true;
+    loop {
+        let (line, next) = match find_bytes(h_rest, line_sep) {
+            Some(p) => (&h_rest[..p], Some(&h_rest[p + line_sep.len()..])),
+            None => (h_rest, None),
+        };
+        if !first {
+            rebuilt.extend_from_slice(line_sep);
+        }
+        first = false;
+        if line.len() >= 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+            rebuilt.extend_from_slice(format!("Content-Length: {}", body.len()).as_bytes());
+            saw_cl = true;
+        } else {
+            rebuilt.extend_from_slice(line);
+        }
+        match next {
+            Some(n) => h_rest = n,
+            None => break,
+        }
     }
+    if !saw_cl && !body.is_empty() {
+        rebuilt.extend_from_slice(line_sep);
+        rebuilt.extend_from_slice(format!("Content-Length: {}", body.len()).as_bytes());
+    }
+    rebuilt.extend_from_slice(&out[pos..pos + sep_len]);
+    rebuilt.extend_from_slice(body);
+    rebuilt
 }
 
 type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -158,10 +253,11 @@ pub struct ReplayClient {
 }
 
 impl ReplayClient {
-    pub fn new() -> Self {
+    pub fn new(insecure: bool) -> Self {
         let _ = aws_lc_rs::default_provider().install_default();
+        let tls_cfg = build_tls_client_config(insecure);
         let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_tls_config(tls_cfg)
             .https_or_http()
             .enable_http1()
             .enable_http2()
@@ -174,14 +270,18 @@ impl ReplayClient {
         Self { client }
     }
 
-    /// Parses raw HTTP wire bytes and sends them to `target_url`.
+    /// Parses raw HTTP wire bytes (binary-safe) and sends them to `target_url` with a 30 s deadline
+    /// and 10 MB response cap.
     pub async fn send_raw(&self, target_url: &str, raw_request: &[u8]) -> Result<ReplayResponse, String> {
-        let text = String::from_utf8_lossy(raw_request);
-        let (head, body) = text
-            .split_once("\r\n\r\n")
-            .or_else(|| text.split_once("\n\n"))
-            .unwrap_or((&text, ""));
+        let (head_bytes, body_bytes) = if let Some(p) = find_bytes(raw_request, b"\r\n\r\n") {
+            (&raw_request[..p], &raw_request[p + 4..])
+        } else if let Some(p) = find_bytes(raw_request, b"\n\n") {
+            (&raw_request[..p], &raw_request[p + 2..])
+        } else {
+            (raw_request, b"".as_slice())
+        };
 
+        let head = std::str::from_utf8(head_bytes).map_err(|_| "non-UTF-8 headers".to_owned())?;
         let mut lines = head.lines();
         let first = lines.next().ok_or_else(|| "empty request".to_owned())?;
         let mut parts = first.split_whitespace();
@@ -189,7 +289,9 @@ impl ReplayClient {
         let path_part = parts.next().unwrap_or("/");
         let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| e.to_string())?;
 
-        let base: Uri = target_url.parse().map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
+        let base: Uri = target_url
+            .parse()
+            .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
         let uri_str = if path_part.starts_with("http://") || path_part.starts_with("https://") {
             path_part.to_owned()
         } else {
@@ -209,32 +311,44 @@ impl ReplayClient {
         }
 
         let req = builder
-            .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
+            .body(Full::new(Bytes::from(body_bytes.to_vec())))
             .map_err(|e| e.to_string())?;
 
         let start = Instant::now();
-        let resp = self.client.request(req).await.map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(FUZZER_REQ_TIMEOUT, self.client.request(req))
+            .await
+            .map_err(|_| "request timed out after 30s".to_owned())?
+            .map_err(|e| e.to_string())?;
+
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
             .iter()
             .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
             .collect();
-        let collected = resp.into_body().collect().await.map_err(|e| e.to_string())?;
+
+        let mut body_stream = resp.into_body();
+        let mut collected = Vec::new();
+        while let Some(res) = tokio::time::timeout(FUZZER_REQ_TIMEOUT, body_stream.frame())
+            .await
+            .map_err(|_| "response body timed out".to_owned())?
+        {
+            let frame = res.map_err(|e| e.to_string())?;
+            if let Some(data) = frame.data_ref() {
+                if collected.len() + data.len() > FUZZER_MAX_RESP_BYTES {
+                    return Err("response exceeds 10 MB cap".to_owned());
+                }
+                collected.extend_from_slice(data);
+            }
+        }
         let latency_ms = start.elapsed().as_millis() as i64;
 
         Ok(ReplayResponse {
             status,
             latency_ms,
             headers,
-            body: collected.to_bytes().to_vec(),
+            body: collected,
         })
-    }
-}
-
-impl Default for ReplayClient {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -242,24 +356,33 @@ impl Default for ReplayClient {
 pub struct FuzzJobSpec {
     pub run_id: i64,
     pub target_url: String,
-    pub template: String,
+    pub template: Vec<u8>,
     pub mode: AttackMode,
     pub wordlists: Vec<Vec<String>>,
     pub concurrency: usize,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel_rx: watch::Receiver<bool>,
 }
 
-/// Executes unthrottled fuzz runs and batches attempts into `fuzz_attempts`.
+/// Executes memory-bounded streaming fuzz runs via `JoinSet` + `PayloadIter`.
 pub struct FuzzerEngine {
     client: ReplayClient,
     storage: Arc<StorageEngine>,
+    ws_tx: Option<broadcast::Sender<String>>,
+    global_sem: Arc<Semaphore>,
 }
 
 impl FuzzerEngine {
-    pub fn new(storage: Arc<StorageEngine>) -> Self {
+    pub fn new(
+        storage: Arc<StorageEngine>,
+        insecure: bool,
+        ws_tx: Option<broadcast::Sender<String>>,
+        global_sem: Arc<Semaphore>,
+    ) -> Self {
         Self {
-            client: ReplayClient::new(),
+            client: ReplayClient::new(insecure),
             storage,
+            ws_tx,
+            global_sem,
         }
     }
 
@@ -297,82 +420,137 @@ impl FuzzerEngine {
         Ok(())
     }
 
-    /// Runs a fuzzing campaign with `concurrency` workers and `500`-row WAL batch commits.
-    pub async fn execute_run(&self, spec: FuzzJobSpec) {
-        let num_markers = count_markers(&spec.template);
-        let combos = build_payload_combinations(spec.mode, &spec.wordlists, num_markers);
-        let sem = Arc::new(Semaphore::new(spec.concurrency.max(1)));
-        let mut handles = Vec::with_capacity(combos.len());
+    /// Streams payloads via `PayloadIter` into a bounded `JoinSet` and flushes `fuzz_attempts` batches.
+    pub async fn execute_run(&self, mut spec: FuzzJobSpec) {
+        let defaults = extract_marker_defaults(&spec.template);
+        let wordlists_bytes: Vec<Vec<Vec<u8>>> = spec
+            .wordlists
+            .into_iter()
+            .map(|wl| wl.into_iter().map(String::into_bytes).collect())
+            .collect();
+        let mut iter = PayloadIter::new(spec.mode, wordlists_bytes, defaults);
 
-        for payload_vec in combos {
-            if spec.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let permit = sem.clone().acquire_owned().await.unwrap();
-            let client = self.client.clone();
-            let cas = self.storage.cas().clone();
-            let target = spec.target_url.clone();
-            let raw = substitute_markers_and_recalc_length(&spec.template, &payload_vec);
-            let cancel_c = spec.cancel.clone();
-            let run_id = spec.run_id;
+        let max_in_flight = spec.concurrency.clamp(1, GLOBAL_FUZZER_CONCURRENCY);
+        let mut join_set: JoinSet<Option<FuzzAttemptRecord>> = JoinSet::new();
+        let mut batch: Vec<FuzzAttemptRecord> = Vec::with_capacity(500);
+        let mut batch_bytes = 0usize;
+        let mut completed = 0usize;
+        let mut cancelled = *spec.cancel_rx.borrow();
 
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                if cancel_c.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let ts_ms = crate::storage::gc::current_time_ms();
-                let payload_json = serde_json::to_string(&payload_vec).unwrap_or_default();
-                match client.send_raw(&target, &raw).await {
-                    Ok(resp) => {
-                        let resp_len = resp.body.len();
-                        let hash = cas.store_bytes(&resp.body).ok().map(|(h, _)| h);
-                        Some(FuzzAttemptRecord {
+        loop {
+            while !cancelled && join_set.len() < max_in_flight {
+                let Some(payload_vec) = iter.next() else {
+                    break;
+                };
+                let permit = tokio::select! {
+                    p = self.global_sem.clone().acquire_owned() => p.unwrap(),
+                    _ = spec.cancel_rx.changed() => {
+                        cancelled = true;
+                        break;
+                    }
+                };
+
+                let client = self.client.clone();
+                let cas = self.storage.cas().clone();
+                let target = spec.target_url.clone();
+                let raw = substitute_markers_and_recalc_length(&spec.template, &payload_vec);
+                let run_id = spec.run_id;
+                let payload_strs: Vec<String> = payload_vec
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect();
+
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let ts_ms = crate::storage::gc::current_time_ms();
+                    let payload_json = serde_json::to_string(&payload_strs).unwrap_or_default();
+                    match client.send_raw(&target, &raw).await {
+                        Ok(resp) => {
+                            let resp_len = resp.body.len();
+                            let hash = tokio::task::spawn_blocking(move || {
+                                cas.store_bytes(&resp.body).ok().map(|(h, _)| h)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            Some(FuzzAttemptRecord {
+                                run_id,
+                                ts_ms,
+                                payload_json,
+                                status: Some(resp.status as i32),
+                                resp_len,
+                                latency_ms: resp.latency_ms,
+                                resp_blob_hash: hash,
+                                error_text: None,
+                            })
+                        }
+                        Err(err) => Some(FuzzAttemptRecord {
                             run_id,
                             ts_ms,
                             payload_json,
-                            status: Some(resp.status as i32),
-                            resp_len,
-                            latency_ms: resp.latency_ms,
-                            resp_blob_hash: hash,
-                            error_text: None,
-                        })
+                            status: None,
+                            resp_len: 0,
+                            latency_ms: 0,
+                            resp_blob_hash: None,
+                            error_text: Some(err),
+                        }),
                     }
-                    Err(err) => Some(FuzzAttemptRecord {
-                        run_id,
-                        ts_ms,
-                        payload_json,
-                        status: None,
-                        resp_len: 0,
-                        latency_ms: 0,
-                        resp_blob_hash: None,
-                        error_text: Some(err),
-                    }),
-                }
-            }));
-        }
+                });
+            }
 
-        let mut batch = Vec::with_capacity(500);
-        for h in handles {
-            if let Ok(Some(rec)) = h.await {
-                batch.push(rec);
-                if batch.len() >= 500 {
-                    let to_send = std::mem::take(&mut batch);
-                    self.storage.ingest().send_fuzz_batch(to_send).await;
+            if join_set.is_empty() {
+                break;
+            }
+
+            tokio::select! {
+                res = join_set.join_next() => {
+                    if let Some(Ok(Some(rec))) = res {
+                        completed += 1;
+                        batch_bytes += rec.payload_json.len() + rec.resp_len.min(1024);
+                        batch.push(rec);
+                        if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
+                            let to_send = std::mem::take(&mut batch);
+                            batch_bytes = 0;
+                            self.storage.ingest().send_fuzz_batch(to_send).await;
+                            self.emit_progress(spec.run_id, completed, "running");
+                        }
+                    }
+                }
+                _ = spec.cancel_rx.changed(), if !cancelled => {
+                    cancelled = true;
+                    join_set.abort_all();
                 }
             }
         }
+
         if !batch.is_empty() {
             self.storage.ingest().send_fuzz_batch(batch).await;
         }
-        self.storage.ingest().flush().await;
+        let _ = self.storage.ingest().flush().await;
 
-        let final_status = if spec.cancel.load(Ordering::Relaxed) {
+        let final_status = if cancelled {
             FuzzRunStatus::Cancelled
         } else {
             FuzzRunStatus::Completed
         };
         let _ = self.update_run_status(spec.run_id, final_status);
+        self.emit_progress(
+            spec.run_id,
+            completed,
+            if cancelled { "cancelled" } else { "completed" },
+        );
+    }
+
+    fn emit_progress(&self, run_id: i64, completed: usize, status: &str) {
+        if let Some(ws) = &self.ws_tx {
+            let _ = ws.send(
+                serde_json::json!({
+                    "type": "fuzzer_progress",
+                    "data": { "run_id": run_id, "completed": completed, "status": status }
+                })
+                .to_string(),
+            );
+        }
     }
 }
 
@@ -381,24 +559,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marker_iterators_and_content_length_recalc() {
-        let tpl = "POST /login HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nuser=§u§&pass=§p§";
-        assert_eq!(count_markers(tpl), 2);
+    fn sniper_preserves_other_marker_defaults_and_binary_substitution() {
+        let tpl = b"POST /login HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nuser=\xC2\xA7admin\xC2\xA7&pass=\xC2\xA7secret\xC2\xA7&bin=\x00\xFF";
+        let defaults = extract_marker_defaults(tpl);
+        assert_eq!(defaults, vec![b"admin".to_vec(), b"secret".to_vec()]);
 
-        let lists = vec![
-            vec!["alice".to_owned(), "bob".to_owned()],
-            vec!["123".to_owned(), "456".to_owned()],
-        ];
-        let pitch = build_payload_combinations(AttackMode::Pitchfork, &lists, 2);
-        assert_eq!(pitch.len(), 2);
-        assert_eq!(pitch[1], vec!["bob", "456"]);
+        let wl = vec![vec![b"bob".to_vec(), b"alice".to_vec()]];
+        let sniper: Vec<Vec<Vec<u8>>> = PayloadIter::new(AttackMode::Sniper, wl, defaults).collect();
+        // 2 markers * 2 words = 4 combinations, one position at a time
+        assert_eq!(sniper.len(), 4);
+        assert_eq!(sniper[0], vec![b"bob".to_vec(), b"secret".to_vec()]);
+        assert_eq!(sniper[1], vec![b"alice".to_vec(), b"secret".to_vec()]);
+        assert_eq!(sniper[2], vec![b"admin".to_vec(), b"bob".to_vec()]);
+        assert_eq!(sniper[3], vec![b"admin".to_vec(), b"alice".to_vec()]);
 
-        let cluster = build_payload_combinations(AttackMode::ClusterBomb, &lists, 2);
-        assert_eq!(cluster.len(), 4);
-
-        let substituted = substitute_markers_and_recalc_length(tpl, &pitch[0]);
-        let s = String::from_utf8(substituted).unwrap();
-        assert!(s.contains("Content-Length: 19\r\n"));
-        assert!(s.ends_with("user=alice&pass=123"));
+        let substituted = substitute_markers_and_recalc_length(tpl, &sniper[0]);
+        assert!(substituted.ends_with(b"user=bob&pass=secret&bin=\x00\xFF"));
+        assert!(find_bytes(&substituted, b"Content-Length: 27\r\n").is_some());
     }
 }

@@ -297,15 +297,12 @@ impl ParquetExporter {
 }
 
 fn load_body_opt(storage: &StorageEngine, hash: Option<&str>, mode: BodyMode) -> Option<Vec<u8>> {
-    if mode == BodyMode::HashOnly {
-        return None;
-    }
     let h = hash?;
-    let mut bytes = storage.cas().read_bytes(h).ok()?;
-    if mode == BodyMode::Preview && bytes.len() > PREVIEW_BODY_CAP_BYTES {
-        bytes.truncate(PREVIEW_BODY_CAP_BYTES);
+    match mode {
+        BodyMode::HashOnly => None,
+        BodyMode::Preview => storage.cas().read_bytes_capped(h, PREVIEW_BODY_CAP_BYTES).ok(),
+        BodyMode::Full => storage.cas().read_bytes(h).ok(),
     }
-    Some(bytes)
 }
 
 struct BatchAccumulator {
@@ -439,6 +436,8 @@ mod tests {
                 resp_headers_json: Some("{}".to_owned()),
                 req_blob_hash: Some(h.clone()),
                 resp_blob_hash: Some(h),
+                req_size_bytes: 300_000,
+                resp_size_bytes: 300_000,
                 is_truncated: false,
             },
             None,
@@ -447,7 +446,7 @@ mod tests {
             None,
             128,
         );
-        engine.ingest().flush().await;
+        engine.ingest().flush().await.unwrap();
 
         let out_file = dir.path().join("out.parquet");
         let stats = ParquetExporter::export(

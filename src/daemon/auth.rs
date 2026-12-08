@@ -12,15 +12,26 @@ use tokio::sync::Mutex;
 pub const BOOTSTRAP_TTL: Duration = Duration::from_secs(60);
 /// One-time WebSocket ticket TTL (30 s).
 pub const WS_TICKET_TTL: Duration = Duration::from_secs(30);
+/// Session cookie TTL (24 h).
+pub const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum concurrent active sessions before oldest-session eviction.
+pub const MAX_SESSIONS: usize = 64;
 /// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "pushup_session";
+
+#[derive(Clone)]
+struct SessionEntry {
+    csrf_token: String,
+    created_at: Instant,
+    expires_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct AuthState {
     pub ui_port: u16,
     pub bearer_token: String,
     bootstrap_codes: Arc<Mutex<HashMap<String, Instant>>>,
-    sessions: Arc<Mutex<HashMap<String, String>>>, // session_id -> csrf_token
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>, // session_id -> SessionEntry
     ws_tickets: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
@@ -84,10 +95,28 @@ impl AuthState {
         }
         let session_id = random_hex(32).ok()?;
         let csrf_token = random_hex(24).ok()?;
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), csrf_token.clone());
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|_, entry| now <= entry.expires_at);
+        while sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest_key) = sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                csrf_token: csrf_token.clone(),
+                created_at: now,
+                expires_at: now + SESSION_TTL,
+            },
+        );
         Some((session_id, csrf_token))
     }
 
@@ -139,8 +168,16 @@ impl AuthState {
             .map(|(_, v)| v)
             .ok_or(StatusCode::UNAUTHORIZED)?;
 
-        let sessions = self.sessions.lock().await;
-        let expected_csrf = sessions.get(session_id).ok_or(StatusCode::UNAUTHORIZED)?;
+        let mut sessions = self.sessions.lock().await;
+        let expected_csrf = match sessions.get(session_id) {
+            Some(entry) if Instant::now() <= entry.expires_at => entry.csrf_token.clone(),
+            Some(_) => {
+                sessions.remove(session_id);
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            None => return Err(StatusCode::UNAUTHORIZED),
+        };
+        drop(sessions);
 
         let needs_csrf = matches!(
             *method,
@@ -281,5 +318,46 @@ mod tests {
         let ticket = auth.issue_ws_ticket().await.unwrap();
         assert!(auth.consume_ws_ticket(&ticket).await);
         assert!(!auth.consume_ws_ticket(&ticket).await);
+    }
+
+    #[tokio::test]
+    async fn auth_expires_sessions_and_caps_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth, _) = AuthState::init(dir.path(), 8081).unwrap();
+
+        // Insert an already-expired session and verify authorize rejects & removes it.
+        {
+            let mut sessions = auth.sessions.lock().await;
+            sessions.insert(
+                "expired_sess".to_string(),
+                SessionEntry {
+                    csrf_token: "csrf".to_string(),
+                    created_at: Instant::now() - Duration::from_secs(100),
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
+        }
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "127.0.0.1:8081".parse().unwrap());
+        hdrs.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}=expired_sess").parse().unwrap(),
+        );
+        assert_eq!(
+            auth.authorize(&Method::GET, &hdrs).await,
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(auth.sessions.lock().await.is_empty());
+
+        // Verify MAX_SESSIONS FIFO eviction via exchange_bootstrap.
+        for i in 0..(MAX_SESSIONS + 5) {
+            let code = format!("code_{i}");
+            auth.bootstrap_codes
+                .lock()
+                .await
+                .insert(code.clone(), Instant::now() + BOOTSTRAP_TTL);
+            assert!(auth.exchange_bootstrap(&code).await.is_some());
+        }
+        assert_eq!(auth.sessions.lock().await.len(), MAX_SESSIONS);
     }
 }

@@ -24,13 +24,15 @@ pub struct GcStats {
 /// 2. Checks `active_leases` (`expires_at_ms > now_ms`); if an export lease is active, skips `blobs`/CAS sweep.
 /// 3. Otherwise deletes up to `LIMIT 500` unreferenced `blobs` rows older than `60 s` (triggering `blobs_fts` cleanup)
 ///    and removes their `cas/ab/cd/<hash>.zst` files, then runs `PRAGMA wal_checkpoint(PASSIVE)`.
-pub fn run_gc(conn: &Connection, cas: &CasStore, now_ms: i64) -> rusqlite::Result<GcStats> {
+pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::Result<GcStats> {
     let mut stats = GcStats {
         tmp_files_removed: sweep_tmp_dir(cas, Duration::from_millis(GC_GRACE_WINDOW_MS as u64)),
         ..Default::default()
     };
 
-    let has_active_lease: bool = conn
+    let cutoff_ms = now_ms - GC_GRACE_WINDOW_MS;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_active_lease: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM active_leases WHERE expires_at_ms > ?1 LIMIT 1)",
             params![now_ms],
@@ -43,37 +45,37 @@ pub fn run_gc(conn: &Connection, cas: &CasStore, now_ms: i64) -> rusqlite::Resul
         return Ok(stats);
     }
 
-    let cutoff_ms = now_ms - GC_GRACE_WINDOW_MS;
-    let mut stmt = conn.prepare(
-        "SELECT hash FROM blobs
-         WHERE created_at_ms < ?1
-           AND hash NOT IN (
-               SELECT req_blob_hash FROM requests WHERE req_blob_hash IS NOT NULL
-               UNION
-               SELECT resp_blob_hash FROM requests WHERE resp_blob_hash IS NOT NULL
-               UNION
-               SELECT resp_blob_hash FROM fuzz_attempts WHERE resp_blob_hash IS NOT NULL
-           )
-         LIMIT ?2",
-    )?;
-
-    let hashes: Vec<String> = stmt
-        .query_map(params![cutoff_ms, GC_BATCH_LIMIT as i64], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+    let hashes: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT hash FROM blobs
+             WHERE created_at_ms < ?1
+               AND hash NOT IN (
+                   SELECT req_blob_hash FROM requests WHERE req_blob_hash IS NOT NULL
+                   UNION
+                   SELECT resp_blob_hash FROM requests WHERE resp_blob_hash IS NOT NULL
+                   UNION
+                   SELECT resp_blob_hash FROM fuzz_attempts WHERE resp_blob_hash IS NOT NULL
+               )
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff_ms, GC_BATCH_LIMIT as i64], |row| row.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
 
     if !hashes.is_empty() {
-        let tx = conn.unchecked_transaction()?;
         for hash in &hashes {
             let deleted = tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash])?;
             stats.blobs_removed += deleted;
         }
-        tx.commit()?;
+    }
+    tx.commit()?;
 
-        for hash in &hashes {
-            if let Ok(true) = cas.delete_blob(hash) {
-                stats.cas_files_removed += 1;
-            }
+    for hash in &hashes {
+        if let Ok(true) = cas.delete_blob(hash) {
+            stats.cas_files_removed += 1;
         }
     }
 

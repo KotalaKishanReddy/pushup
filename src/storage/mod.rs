@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use self::cas::CasStore;
 use self::ingest::{spawn_ingest_actor, IngestHandle};
@@ -38,6 +39,8 @@ pub struct CaptureRecord {
     pub resp_headers_json: Option<String>,
     pub req_blob_hash: Option<String>,
     pub resp_blob_hash: Option<String>,
+    pub req_size_bytes: usize,
+    pub resp_size_bytes: usize,
     pub is_truncated: bool,
 }
 
@@ -123,6 +126,14 @@ pub struct StorageEngine {
 impl StorageEngine {
     /// Opens or initializes `<data_dir>/pushup.db` and `<data_dir>/cas/`, running migrations.
     pub fn open(data_dir: &Path) -> rusqlite::Result<Self> {
+        Self::open_with_ws(data_dir, None)
+    }
+
+    /// Opens `StorageEngine` with an optional `ws_tx` broadcast channel for `history_item` events.
+    pub fn open_with_ws(
+        data_dir: &Path,
+        ws_tx: Option<broadcast::Sender<String>>,
+    ) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
@@ -136,7 +147,7 @@ impl StorageEngine {
         configure_connection(&init_conn)?;
         drop(init_conn);
 
-        let (ingest, writer_thread) = spawn_ingest_actor(db_path.clone(), cas.clone())?;
+        let (ingest, writer_thread) = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx)?;
 
         let mut readers = Vec::with_capacity(2);
         for _ in 0..2 {
@@ -179,9 +190,9 @@ impl StorageEngine {
 
     /// Runs an immediate garbage collection pass using a dedicated connection.
     pub fn run_gc(&self, now_ms: i64) -> rusqlite::Result<gc::GcStats> {
-        let conn = Connection::open(&self.db_path)?;
+        let mut conn = Connection::open(&self.db_path)?;
         configure_connection(&conn)?;
-        gc::run_gc(&conn, &self.cas, now_ms)
+        gc::run_gc(&mut conn, &self.cas, now_ms)
     }
 
     /// Inserts or refreshes a coarse export lease in `active_leases`.
@@ -202,6 +213,60 @@ impl StorageEngine {
         configure_connection(&conn)?;
         conn.execute("DELETE FROM active_leases WHERE lease_id = ?1", params![lease_id])?;
         Ok(())
+    }
+
+    /// Loads persisted `scope_rules` from SQLite.
+    pub fn load_scope_rules(&self) -> rusqlite::Result<Vec<ScopeRule>> {
+        self.with_reader(0, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, pattern, is_regex, include, enabled FROM scope_rules ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(ScopeRule {
+                        id: r.get(0)?,
+                        pattern: r.get(1)?,
+                        is_regex: r.get::<_, i64>(2)? != 0,
+                        include: r.get::<_, i64>(3)? != 0,
+                        enabled: r.get::<_, i64>(4)? != 0,
+                    })
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(rows)
+        })
+    }
+
+    /// Loads persisted `match_replace_rules` from SQLite.
+    pub fn load_match_replace_rules(&self) -> rusqlite::Result<Vec<MatchReplaceRule>> {
+        self.with_reader(0, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, priority, target, pattern, replacement, is_regex, enabled
+                 FROM match_replace_rules ORDER BY priority ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let t_str: String = r.get(2)?;
+                    let target = match t_str.as_str() {
+                        "req_header" => MatchReplaceTarget::ReqHeader,
+                        "req_body" => MatchReplaceTarget::ReqBody,
+                        "resp_header" => MatchReplaceTarget::RespHeader,
+                        _ => MatchReplaceTarget::RespBody,
+                    };
+                    Ok(MatchReplaceRule {
+                        id: r.get(0)?,
+                        priority: r.get(1)?,
+                        target,
+                        pattern: r.get(3)?,
+                        replacement: r.get(4)?,
+                        is_regex: r.get::<_, i64>(5)? != 0,
+                        enabled: r.get::<_, i64>(6)? != 0,
+                    })
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(rows)
+        })
     }
 }
 
@@ -234,6 +299,8 @@ mod tests {
                 resp_headers_json: Some("{}".to_owned()),
                 req_blob_hash: Some(req_hash.clone()),
                 resp_blob_hash: Some(resp_hash.clone()),
+                req_size_bytes: 8,
+                resp_size_bytes: 22,
                 is_truncated: false,
             },
             None,
@@ -243,9 +310,9 @@ mod tests {
             256,
         );
         assert!(ok);
-        engine.ingest().flush().await;
+        engine.ingest().flush().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        engine.ingest().flush().await;
+        engine.ingest().flush().await.unwrap();
 
         let count: i64 = engine
             .with_reader(0, |c| {

@@ -2,7 +2,8 @@ use std::fs::File;
 
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
-use pushup::storage::{CaptureRecord, StorageEngine};
+use pushup::fuzzer::{substitute_markers_and_recalc_length, AttackMode, PayloadIter};
+use pushup::storage::{CaptureRecord, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
 
 #[tokio::test]
 async fn end_to_end_fts5_search_and_parquet_export() {
@@ -26,6 +27,8 @@ async fn end_to_end_fts5_search_and_parquet_export() {
             resp_headers_json: Some(r#"{"content-type":"application/json"}"#.to_owned()),
             req_blob_hash: Some(h.clone()),
             resp_blob_hash: Some(h),
+            req_size_bytes: body.len(),
+            resp_size_bytes: body.len(),
             is_truncated: false,
         },
         Some("application/json".to_owned()),
@@ -34,20 +37,23 @@ async fn end_to_end_fts5_search_and_parquet_export() {
         None,
         512,
     );
-    engine.ingest().flush().await;
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    engine.ingest().flush().await;
-
-    // Verify FTS5 body + metadata match
-    let matched: i64 = engine
-        .with_reader(0, |c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM blobs_fts WHERE blobs_fts MATCH 'sql_injection_marker'",
-                [],
-                |r| r.get(0),
-            )
-        })
-        .unwrap();
+    let mut matched = 0i64;
+    for _ in 0..40 {
+        engine.ingest().flush().await.unwrap();
+        matched = engine
+            .with_reader(0, |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM blobs_fts WHERE blobs_fts MATCH 'sql_injection_marker'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        if matched == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert_eq!(matched, 1);
 
     let out_parquet = dir.path().join("capture.parquet");
@@ -64,4 +70,77 @@ async fn end_to_end_fts5_search_and_parquet_export() {
 
     let reader = SerializedFileReader::new(File::open(&out_parquet).unwrap()).unwrap();
     assert_eq!(reader.metadata().file_metadata().num_rows(), 1);
+}
+
+#[tokio::test]
+async fn scope_and_match_replace_persist_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = StorageEngine::open(dir.path()).unwrap();
+        engine
+            .ingest()
+            .replace_scope_rules(vec![ScopeRule {
+                id: 1,
+                include: true,
+                pattern: "*.example.com".to_owned(),
+                is_regex: false,
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+        engine
+            .ingest()
+            .replace_match_replace_rules(vec![MatchReplaceRule {
+                id: 1,
+                priority: 1,
+                target: MatchReplaceTarget::RespBody,
+                pattern: "old".to_owned(),
+                replacement: "new".to_owned(),
+                is_regex: false,
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+    }
+
+    let reopened = StorageEngine::open(dir.path()).unwrap();
+    let scopes = reopened.load_scope_rules().unwrap();
+    let mrs = reopened.load_match_replace_rules().unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].pattern, "*.example.com");
+    assert_eq!(mrs.len(), 1);
+    assert_eq!(mrs[0].replacement, "new");
+}
+
+#[tokio::test]
+async fn cas_read_bytes_capped_bounds_preview_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let big = vec![b'A'; 512 * 1024];
+    let (hash, _) = engine.cas().store_bytes(&big).unwrap();
+    let preview = engine.cas().read_bytes_capped(&hash, 256 * 1024).unwrap();
+    assert_eq!(preview.len(), 256 * 1024);
+}
+
+#[test]
+fn lazy_sniper_defaults_and_binary_substitution() {
+    let defaults = vec![b"10".to_vec(), b"20".to_vec()];
+    let wordlists = vec![vec![b"a".to_vec(), b"b".to_vec()]];
+    let iter = PayloadIter::new(AttackMode::Sniper, wordlists, defaults);
+    let combos: Vec<Vec<Vec<u8>>> = iter.collect();
+    assert_eq!(
+        combos,
+        vec![
+            vec![b"a".to_vec(), b"20".to_vec()],
+            vec![b"b".to_vec(), b"20".to_vec()],
+            vec![b"10".to_vec(), b"a".to_vec()],
+            vec![b"10".to_vec(), b"b".to_vec()],
+        ]
+    );
+
+    // Binary template with non-UTF-8 bytes preserves exact bytes outside markers
+    let mut tpl = b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n\xff\xfe".to_vec();
+    tpl.extend_from_slice("§1§".as_bytes());
+    let out = substitute_markers_and_recalc_length(&tpl, &[b"HELLO".to_vec()]);
+    assert!(out.starts_with(b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n\xff\xfeHELLO"));
 }

@@ -1,6 +1,3 @@
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,8 +10,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Global passive capture memory budget across all active `TeeBody` streams (48 MiB).
 pub const GLOBAL_CAPTURE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
-/// Inline RAM slab threshold per message before spilling to `cas/tmp/` (64 KiB).
-pub const INLINE_SLAB_BYTES: usize = 64 * 1024;
 /// Maximum uncompressed wire capture per message (10 MiB).
 pub const MAX_WIRE_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -29,11 +24,6 @@ pub struct TeeMetrics {
 #[derive(Debug)]
 pub enum CapturedPayload {
     Inline(Vec<u8>),
-    SpilledZst {
-        tmp_path: PathBuf,
-        blake3_hex: String,
-        uncompressed_len: usize,
-    },
     Dropped,
 }
 
@@ -44,24 +34,15 @@ pub struct TeeCompletion {
     pub is_truncated: bool,
 }
 
-struct SpillState {
-    tmp_path: PathBuf,
-    encoder: zstd::stream::write::Encoder<'static, File>,
-}
-
-/// Zero-copy-forwarding `http_body::Body` adapter that tees `Frame::Data` into a bounded
-/// inline slab / `cas/tmp/` Zstd spill while forwarding `Frame::Data` and `Frame::Trailers`
-/// downstream immediately.
+/// Non-blocking `http_body::Body` adapter that tees `Frame::Data` into a semaphore-bounded
+/// buffer while forwarding `Frame::Data` and `Frame::Trailers` downstream immediately.
+/// CAS Zstd compression and file I/O are offloaded to `spawn_blocking` after completion.
 pub struct TeeBody<B> {
     inner: B,
-    tmp_dir: PathBuf,
     semaphore: Arc<Semaphore>,
     metrics: Arc<TeeMetrics>,
-    inline_buf: Vec<u8>,
-    inline_permits: Vec<OwnedSemaphorePermit>,
-    spill: Option<SpillState>,
-    hasher: blake3::Hasher,
-    captured_bytes: usize,
+    buf: Vec<u8>,
+    permits: Vec<OwnedSemaphorePermit>,
     is_truncated: bool,
     capture_dropped: bool,
     finished: bool,
@@ -71,7 +52,6 @@ pub struct TeeBody<B> {
 impl<B> TeeBody<B> {
     pub fn new<F>(
         inner: B,
-        tmp_dir: PathBuf,
         semaphore: Arc<Semaphore>,
         metrics: Arc<TeeMetrics>,
         on_complete: F,
@@ -81,14 +61,10 @@ impl<B> TeeBody<B> {
     {
         Self {
             inner,
-            tmp_dir,
             semaphore,
             metrics,
-            inline_buf: Vec::new(),
-            inline_permits: Vec::new(),
-            spill: None,
-            hasher: blake3::Hasher::new(),
-            captured_bytes: 0,
+            buf: Vec::new(),
+            permits: Vec::new(),
             is_truncated: false,
             capture_dropped: false,
             finished: false,
@@ -109,7 +85,7 @@ impl<B> TeeBody<B> {
             return;
         }
 
-        let remaining = MAX_WIRE_CAPTURE_BYTES.saturating_sub(self.captured_bytes);
+        let remaining = MAX_WIRE_CAPTURE_BYTES.saturating_sub(self.buf.len());
         if remaining == 0 {
             self.mark_truncated();
             return;
@@ -120,59 +96,21 @@ impl<B> TeeBody<B> {
             self.mark_truncated();
         }
         let slice = &chunk[..to_take];
-        self.hasher.update(slice);
-        self.captured_bytes += slice.len();
 
-        if self.spill.is_none() && self.inline_buf.len() + slice.len() <= INLINE_SLAB_BYTES {
-            match self
-                .semaphore
-                .clone()
-                .try_acquire_many_owned(slice.len() as u32)
-            {
-                Ok(permit) => {
-                    self.inline_permits.push(permit);
-                    self.inline_buf.extend_from_slice(slice);
-                    return;
-                }
-                Err(_) => {
-                    // Global 48 MB semaphore exhausted: drop capture without stalling HTTP stream.
-                    self.drop_capture();
-                    return;
-                }
+        match self
+            .semaphore
+            .clone()
+            .try_acquire_many_owned(slice.len() as u32)
+        {
+            Ok(permit) => {
+                self.permits.push(permit);
+                self.buf.extend_from_slice(slice);
             }
-        }
-
-        // Spill >64 KB to temporary Zstd file in `cas/tmp/` and release inline permits.
-        if self.spill.is_none() {
-            if self.init_spill().is_err() {
-                self.drop_capture();
-                return;
-            }
-            self.inline_permits.clear();
-        }
-
-        if let Some(spill) = &mut self.spill {
-            if spill.encoder.write_all(slice).is_err() {
+            Err(_) => {
+                // Global 48 MB semaphore exhausted: drop capture without stalling HTTP stream.
                 self.drop_capture();
             }
         }
-    }
-
-    fn init_spill(&mut self) -> std::io::Result<()> {
-        fs::create_dir_all(&self.tmp_dir)?;
-        let mut rnd = [0u8; 16];
-        getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-        let name: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
-        let tmp_path = self.tmp_dir.join(format!("spill_{name}.zst"));
-        let file = File::create(&tmp_path)?;
-        let mut encoder = zstd::stream::write::Encoder::new(file, 3)?;
-        if !self.inline_buf.is_empty() {
-            encoder.write_all(&self.inline_buf)?;
-            self.inline_buf.clear();
-            self.inline_buf.shrink_to_fit();
-        }
-        self.spill = Some(SpillState { tmp_path, encoder });
-        Ok(())
     }
 
     fn mark_truncated(&mut self) {
@@ -184,13 +122,9 @@ impl<B> TeeBody<B> {
 
     fn drop_capture(&mut self) {
         self.capture_dropped = true;
-        self.inline_buf.clear();
-        self.inline_permits.clear();
-        if let Some(spill) = self.spill.take() {
-            let path = spill.tmp_path;
-            drop(spill.encoder);
-            let _ = fs::remove_file(path);
-        }
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.permits.clear();
         self.metrics.tee_drops.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -201,44 +135,16 @@ impl<B> TeeBody<B> {
         self.finished = true;
         let payload = if self.capture_dropped {
             CapturedPayload::Dropped
-        } else if let Some(spill) = self.spill.take() {
-            let path = spill.tmp_path;
-            match spill.encoder.finish() {
-                Ok(mut f) => {
-                    let _ = f.flush();
-                    CapturedPayload::SpilledZst {
-                        tmp_path: path,
-                        blake3_hex: self.hasher.finalize().to_hex().to_string(),
-                        uncompressed_len: self.captured_bytes,
-                    }
-                }
-                Err(_) => {
-                    let _ = fs::remove_file(path);
-                    CapturedPayload::Dropped
-                }
-            }
         } else {
-            CapturedPayload::Inline(std::mem::take(&mut self.inline_buf))
+            CapturedPayload::Inline(std::mem::take(&mut self.buf))
         };
-        self.inline_permits.clear();
+        self.permits.clear();
 
         if let Some(cb) = self.on_complete.take() {
             cb(TeeCompletion {
                 payload,
                 is_truncated: self.is_truncated,
             });
-        }
-    }
-}
-
-impl<B> Drop for TeeBody<B> {
-    fn drop(&mut self) {
-        if !self.finished {
-            if let Some(spill) = self.spill.take() {
-                let path = spill.tmp_path;
-                drop(spill.encoder);
-                let _ = fs::remove_file(path);
-            }
         }
     }
 }
@@ -293,14 +199,12 @@ mod tests {
     use std::sync::Mutex;
 
     #[tokio::test]
-    async fn tee_body_spills_truncates_and_preserves_trailers() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn tee_body_truncates_at_10mb_and_preserves_trailers() {
         let sem = Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES));
         let metrics = Arc::new(TeeMetrics::default());
         let result = Arc::new(Mutex::new(None));
         let result_clone = result.clone();
 
-        // Stream 11 MiB + trailing Frame::Trailers
         let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
         let mut frames: Vec<Result<Frame<Bytes>, hudsucker::Error>> =
             (0..11).map(|_| Ok(Frame::data(chunk.clone()))).collect();
@@ -309,18 +213,11 @@ mod tests {
         frames.push(Ok(Frame::trailers(trailers)));
 
         let stream_body = StreamBody::new(hudsucker::futures::stream::iter(frames));
-        let tee = TeeBody::new(
-            stream_body,
-            dir.path().to_path_buf(),
-            sem,
-            metrics.clone(),
-            move |comp| {
-                *result_clone.lock().unwrap() = Some(comp);
-            },
-        );
+        let tee = TeeBody::new(stream_body, sem, metrics.clone(), move |comp| {
+            *result_clone.lock().unwrap() = Some(comp);
+        });
         let body = tee.into_hudsucker_body();
         let collected = body.collect().await.unwrap();
-        assert!(collected.trailers().is_some());
         assert_eq!(
             collected.trailers().unwrap().get("grpc-status").unwrap(),
             "0"
@@ -329,39 +226,24 @@ mod tests {
         let comp = result.lock().unwrap().take().unwrap();
         assert!(comp.is_truncated);
         match comp.payload {
-            CapturedPayload::SpilledZst {
-                tmp_path,
-                uncompressed_len,
-                ..
-            } => {
-                assert_eq!(uncompressed_len, MAX_WIRE_CAPTURE_BYTES);
-                assert!(tmp_path.exists());
-            }
-            other => panic!("expected SpilledZst, got {other:?}"),
+            CapturedPayload::Inline(buf) => assert_eq!(buf.len(), MAX_WIRE_CAPTURE_BYTES),
+            other => panic!("expected Inline, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn tee_body_drops_capture_on_semaphore_exhaustion_without_stalling() {
-        let dir = tempfile::tempdir().unwrap();
-        let sem = Arc::new(Semaphore::new(10)); // Exhausted immediately for 1 KB body
+        let sem = Arc::new(Semaphore::new(10));
         let metrics = Arc::new(TeeMetrics::default());
         let result = Arc::new(Mutex::new(None));
         let result_clone = result.clone();
 
         let inner = BoxBody::new(
-            Full::new(Bytes::from(vec![b'a'; 1024]))
-                .map_err(|never| match never {}),
+            Full::new(Bytes::from(vec![b'a'; 1024])).map_err(|never| match never {}),
         );
-        let tee = TeeBody::new(
-            inner,
-            dir.path().to_path_buf(),
-            sem,
-            metrics.clone(),
-            move |comp| {
-                *result_clone.lock().unwrap() = Some(comp);
-            },
-        );
+        let tee = TeeBody::new(inner, sem, metrics.clone(), move |comp| {
+            *result_clone.lock().unwrap() = Some(comp);
+        });
         let bytes = tee.collect().await.unwrap().to_bytes();
         assert_eq!(bytes.len(), 1024);
         assert_eq!(metrics.tee_drops.load(Ordering::Relaxed), 1);

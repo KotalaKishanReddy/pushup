@@ -95,6 +95,16 @@ impl CasStore {
         zstd::stream::decode_all(file)
     }
 
+    /// Stream-decompresses at most `max_bytes` from a stored blob without inflating the full payload.
+    pub fn read_bytes_capped(&self, hash_hex: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let path = self.blob_path(hash_hex)?;
+        let file = File::open(path)?;
+        let dec = zstd::stream::Decoder::new(file)?;
+        let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
+        dec.take(max_bytes as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
     /// Deletes a stored blob file if it exists.
     pub fn delete_blob(&self, hash_hex: &str) -> io::Result<bool> {
         let path = self.blob_path(hash_hex)?;

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -11,9 +11,11 @@ use axum::{Json, Router};
 use rusqlite::params;
 use rust_embed::Embed;
 use serde::Deserialize;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex, Semaphore};
 
-use crate::fuzzer::{AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient};
+use crate::fuzzer::{
+    AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient, MAX_WORDLIST_ENTRIES,
+};
 use crate::proxy::handler::{InterceptDecision, InterceptState};
 use crate::proxy::PushupHttpHandler;
 use crate::storage::{
@@ -32,7 +34,9 @@ pub struct AppState {
     pub storage: Arc<StorageEngine>,
     pub proxy_handler: PushupHttpHandler,
     pub replay_client: ReplayClient,
-    pub fuzz_cancels: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    pub insecure: bool,
+    pub global_fuzz_sem: Arc<Semaphore>,
+    pub fuzz_cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     pub ws_tx: broadcast::Sender<String>,
 }
 
@@ -276,17 +280,34 @@ async fn post_fuzzer_run(
     if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
         return code.into_response();
     }
+    if body
+        .wordlists
+        .iter()
+        .any(|w| w.len() > MAX_WORDLIST_ENTRIES)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("wordlist exceeds maximum of {MAX_WORDLIST_ENTRIES} entries")
+            })),
+        )
+            .into_response();
+    }
     let Ok(raw) = b64_decode(&body.raw_request_b64) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let template = String::from_utf8_lossy(&raw).into_owned();
-    let engine = FuzzerEngine::new(st.storage.clone());
+    let engine = FuzzerEngine::new(
+        st.storage.clone(),
+        st.insecure,
+        Some(st.ws_tx.clone()),
+        st.global_fuzz_sem.clone(),
+    );
     let Ok(run_id) = engine.create_run(&body.name, &body.target_url, body.template_req_id) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    st.fuzz_cancels.lock().await.insert(run_id, cancel.clone());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    st.fuzz_cancels.lock().await.insert(run_id, cancel_tx);
     let target_url = body.target_url;
     let mode = body.mode;
     let wordlists = body.wordlists;
@@ -298,11 +319,11 @@ async fn post_fuzzer_run(
             .execute_run(FuzzJobSpec {
                 run_id,
                 target_url,
-                template,
+                template: raw,
                 mode,
                 wordlists,
                 concurrency,
-                cancel,
+                cancel_rx,
             })
             .await;
         cancels.lock().await.remove(&run_id);
@@ -390,8 +411,8 @@ async fn post_fuzzer_cancel(
     if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
         return code.into_response();
     }
-    if let Some(flag) = st.fuzz_cancels.lock().await.get(&id) {
-        flag.store(true, Ordering::Relaxed);
+    if let Some(tx) = st.fuzz_cancels.lock().await.get(&id) {
+        let _ = tx.send(true);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -412,6 +433,13 @@ async fn put_scope(
     if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
         return code.into_response();
     }
+    if let Err(e) = st.storage.ingest().replace_scope_rules(rules.clone()).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     *st.proxy_handler.scope_rules.write().await = rules;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -431,6 +459,18 @@ async fn put_match_replace(
 ) -> Response {
     if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
         return code.into_response();
+    }
+    if let Err(e) = st
+        .storage
+        .ingest()
+        .replace_match_replace_rules(rules.clone())
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
     }
     *st.proxy_handler.match_replace_rules.write().await = rules;
     StatusCode::NO_CONTENT.into_response()

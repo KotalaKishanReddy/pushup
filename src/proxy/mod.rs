@@ -8,13 +8,21 @@ use std::time::Instant;
 
 use hudsucker::{HttpContext, HttpHandler, RequestOrResponse};
 use hyper::{HeaderMap, Request, Response, StatusCode};
-use tokio::sync::{RwLock, Semaphore};
+use hyper_rustls::HttpsConnectorBuilder;
+use tokio::sync::{broadcast, RwLock, Semaphore};
 
+use crate::daemon::auth::{b64_encode, random_hex};
 use crate::storage::gc::current_time_ms;
-use crate::storage::{CaptureRecord, MatchReplaceRule, ScopeRule, StorageEngine};
+use crate::storage::{CaptureRecord, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
 
 use self::ca::PushupCa;
-use self::handler::{is_in_scope, is_loop_target, InterceptState, MatchReplaceBudget};
+use self::handler::{
+    apply_body_rules, apply_header_rules, build_tls_client_config, bytes_and_trailers_to_hudsucker_body,
+    is_in_scope, is_loop_target, is_loopback_or_link_local, is_ssrf_blocked_upstream,
+    parse_edited_request, parse_edited_response, serialize_request_wire, serialize_response_wire,
+    try_buffer_body_capped, ChainedBody, InterceptDecision, InterceptState, MatchReplaceBudget,
+    PendingInterceptInfo, MATCH_REPLACE_MAX_BODY_BYTES,
+};
 use self::tee_body::{CapturedPayload, TeeBody, TeeCompletion, TeeMetrics, GLOBAL_CAPTURE_BUDGET_BYTES};
 
 /// Proxy server configuration.
@@ -23,6 +31,8 @@ pub struct ProxyConfig {
     pub proxy_port: u16,
     pub ui_port: u16,
     pub insecure_upstream_tls: bool,
+    pub allow_remote: bool,
+    pub allow_loopback_upstream: bool,
     pub instance_id: String,
 }
 
@@ -40,7 +50,7 @@ struct InFlightRequest {
     req_body: Arc<Mutex<Option<TeeCompletion>>>,
 }
 
-/// Live `hudsucker::HttpHandler` wiring `Scope`, `Intercept`, `Match & Replace`, `TeeBody`,
+/// Live `hudsucker::HttpHandler` wiring `Scope`, `Match & Replace`, `Intercept`, `TeeBody`,
 /// and `StorageEngine` capture ingestion.
 #[derive(Clone)]
 pub struct PushupHttpHandler {
@@ -52,20 +62,28 @@ pub struct PushupHttpHandler {
     pub tee_semaphore: Arc<Semaphore>,
     pub tee_metrics: Arc<TeeMetrics>,
     pub mr_budget: MatchReplaceBudget,
+    pub ws_tx: broadcast::Sender<String>,
     in_flight: Option<InFlightRequest>,
 }
 
 impl PushupHttpHandler {
-    pub fn new(config: ProxyConfig, storage: Arc<StorageEngine>) -> Self {
+    pub fn new(
+        config: ProxyConfig,
+        storage: Arc<StorageEngine>,
+        ws_tx: broadcast::Sender<String>,
+    ) -> Self {
+        let initial_scope = storage.load_scope_rules().unwrap_or_default();
+        let initial_mr = storage.load_match_replace_rules().unwrap_or_default();
         Self {
             config,
             storage,
-            scope_rules: Arc::new(RwLock::new(Vec::new())),
-            match_replace_rules: Arc::new(RwLock::new(Vec::new())),
+            scope_rules: Arc::new(RwLock::new(initial_scope)),
+            match_replace_rules: Arc::new(RwLock::new(initial_mr)),
             intercept: InterceptState::default(),
             tee_semaphore: Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES)),
             tee_metrics: Arc::new(TeeMetrics::default()),
             mr_budget: MatchReplaceBudget::default(),
+            ws_tx,
             in_flight: None,
         }
     }
@@ -86,7 +104,7 @@ fn header_str(headers: &HeaderMap, name: hyper::header::HeaderName) -> Option<St
         .map(ToOwned::to_owned)
 }
 
-fn persist_completion(
+fn persist_completion_blocking(
     storage: &StorageEngine,
     comp: Option<TeeCompletion>,
 ) -> (Option<String>, bool, usize) {
@@ -101,17 +119,6 @@ fn persist_completion(
                 let len = bytes.len();
                 let hash = storage.cas().store_bytes(&bytes).ok().map(|(h, _)| h);
                 (hash, c.is_truncated, len)
-            }
-        }
-        CapturedPayload::SpilledZst {
-            tmp_path,
-            blake3_hex,
-            uncompressed_len,
-        } => {
-            if storage.cas().promote_temp_zst(&tmp_path, &blake3_hex).is_ok() {
-                (Some(blake3_hex), c.is_truncated, uncompressed_len)
-            } else {
-                (None, c.is_truncated, 0)
             }
         }
         CapturedPayload::Dropped => (None, c.is_truncated, 0),
@@ -138,6 +145,19 @@ impl HttpHandler for PushupHttpHandler {
                 .into();
         }
 
+        if is_ssrf_blocked_upstream(
+            req.uri(),
+            req.headers(),
+            self.config.allow_remote,
+            self.config.allow_loopback_upstream,
+        ) {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(hudsucker::Body::empty())
+                .unwrap()
+                .into();
+        }
+
         let host = req
             .uri()
             .host()
@@ -155,6 +175,15 @@ impl HttpHandler for PushupHttpHandler {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
+        // Strip x-pushup-hop for non-loopback upstreams; attach only when targeting loopback.
+        if is_loopback_or_link_local(&host.to_ascii_lowercase()) {
+            if let Ok(hv) = hyper::header::HeaderValue::from_str(&self.config.instance_id) {
+                req.headers_mut().insert("x-pushup-hop", hv);
+            }
+        } else {
+            req.headers_mut().remove("x-pushup-hop");
+        }
+
         let in_scope = {
             let rules = self.scope_rules.read().await;
             is_in_scope(&rules, &host, &path)
@@ -164,37 +193,131 @@ impl HttpHandler for PushupHttpHandler {
             return req.into();
         }
 
-        if let Ok(hv) = hyper::header::HeaderValue::from_str(&self.config.instance_id) {
-            req.headers_mut().insert("x-pushup-hop", hv);
-        }
-
+        // 1. Match & Replace (headers + <= 1 MB body via ChainedBody, releasing permit before Intercept)
         let mr_rules = self.match_replace_rules.read().await.clone();
-        handler::apply_header_rules(
+        apply_header_rules(
             req.headers_mut(),
             &mr_rules,
-            crate::storage::MatchReplaceTarget::ReqHeader,
+            MatchReplaceTarget::ReqHeader,
         );
+        let has_req_body_rules = mr_rules
+            .iter()
+            .any(|r| r.enabled && r.target == MatchReplaceTarget::ReqBody);
+        if has_req_body_rules {
+            if let Ok(_permit) = self
+                .mr_budget
+                .0
+                .clone()
+                .try_acquire_many_owned(MATCH_REPLACE_MAX_BODY_BYTES as u32)
+            {
+                let (mut parts, body) = req.into_parts();
+                req = match try_buffer_body_capped(body, MATCH_REPLACE_MAX_BODY_BYTES).await {
+                    Ok((buf, trailers)) => {
+                        let out = apply_body_rules(
+                            &mut parts.headers,
+                            &buf,
+                            &mr_rules,
+                            MatchReplaceTarget::ReqBody,
+                        )
+                        .unwrap_or(buf);
+                        Request::from_parts(parts, bytes_and_trailers_to_hudsucker_body(out, trailers))
+                    }
+                    Err((frames, tail)) => {
+                        Request::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
+                    }
+                };
+            }
+        }
 
+        // 2. Intercept (if enabled)
+        if *self.intercept.intercept_requests.read().await {
+            let (parts, body) = req.into_parts();
+            req = match try_buffer_body_capped(body, MATCH_REPLACE_MAX_BODY_BYTES).await {
+                Ok((buf, trailers)) => {
+                    let wire =
+                        serialize_request_wire(&parts.method, &parts.uri, &parts.headers, &buf);
+                    let id = random_hex(16).unwrap_or_else(|_| "req".to_owned());
+                    let url = format!("{host}{path}");
+                    let _ = self.ws_tx.send(
+                        serde_json::json!({
+                            "type": "intercept_pending",
+                            "data": { "id": id, "kind": "request", "method": parts.method.as_str(), "url": url }
+                        })
+                        .to_string(),
+                    );
+                    let decision = self
+                        .intercept
+                        .pause_and_wait(PendingInterceptInfo {
+                            id,
+                            kind: "request".to_owned(),
+                            method: parts.method.as_str().to_owned(),
+                            url,
+                            raw_b64: b64_encode(&wire),
+                        })
+                        .await;
+                    match decision {
+                        InterceptDecision::Drop => {
+                            self.in_flight = None;
+                            return Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(hudsucker::Body::empty())
+                                .unwrap()
+                                .into();
+                        }
+                        InterceptDecision::Forward {
+                            modified_raw: Some(edited),
+                        } => {
+                            if let Some((new_req, _)) =
+                                parse_edited_request(&edited, &parts.uri, parts.version)
+                            {
+                                new_req
+                            } else {
+                                Request::from_parts(
+                                    parts,
+                                    bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                                )
+                            }
+                        }
+                        InterceptDecision::Forward { modified_raw: None } => Request::from_parts(
+                            parts,
+                            bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                        ),
+                    }
+                }
+                Err((frames, tail)) => {
+                    Request::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
+                }
+            };
+        }
+
+        // 3. TeeBody
         let req_slot = Arc::new(Mutex::new(None));
         let req_slot_cb = req_slot.clone();
         self.in_flight = Some(InFlightRequest {
             started_at: Instant::now(),
             ts_ms: current_time_ms(),
             protocol: format!("{:?}", req.version()),
-            host,
+            host: req
+                .uri()
+                .host()
+                .map(ToOwned::to_owned)
+                .unwrap_or(host),
             method: req.method().as_str().to_owned(),
-            path,
+            path: req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_owned())
+                .unwrap_or(path),
             req_headers_json: headers_to_json(req.headers()),
             req_mime: header_str(req.headers(), hyper::header::CONTENT_TYPE),
             req_encoding: header_str(req.headers(), hyper::header::CONTENT_ENCODING),
             req_body: req_slot,
         });
 
-        let cas_tmp = self.storage.cas().tmp_dir().to_path_buf();
         let sem = self.tee_semaphore.clone();
         let metrics = self.tee_metrics.clone();
         let (parts, body) = req.into_parts();
-        let tee = TeeBody::new(body, cas_tmp, sem, metrics, move |comp| {
+        let tee = TeeBody::new(body, sem, metrics, move |comp| {
             *req_slot_cb.lock().unwrap() = Some(comp);
         });
         Request::from_parts(parts, tee.into_hudsucker_body()).into()
@@ -209,65 +332,168 @@ impl HttpHandler for PushupHttpHandler {
             return res;
         };
 
+        // 1. Match & Replace (headers + <= 1 MB body via ChainedBody)
         let mr_rules = self.match_replace_rules.read().await.clone();
-        handler::apply_header_rules(
+        apply_header_rules(
             res.headers_mut(),
             &mr_rules,
-            crate::storage::MatchReplaceTarget::RespHeader,
+            MatchReplaceTarget::RespHeader,
         );
+        let has_resp_body_rules = mr_rules
+            .iter()
+            .any(|r| r.enabled && r.target == MatchReplaceTarget::RespBody);
+        if has_resp_body_rules {
+            if let Ok(_permit) = self
+                .mr_budget
+                .0
+                .clone()
+                .try_acquire_many_owned(MATCH_REPLACE_MAX_BODY_BYTES as u32)
+            {
+                let (mut parts, body) = res.into_parts();
+                res = match try_buffer_body_capped(body, MATCH_REPLACE_MAX_BODY_BYTES).await {
+                    Ok((buf, trailers)) => {
+                        let out = apply_body_rules(
+                            &mut parts.headers,
+                            &buf,
+                            &mr_rules,
+                            MatchReplaceTarget::RespBody,
+                        )
+                        .unwrap_or(buf);
+                        Response::from_parts(parts, bytes_and_trailers_to_hudsucker_body(out, trailers))
+                    }
+                    Err((frames, tail)) => {
+                        Response::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
+                    }
+                };
+            }
+        }
 
+        // 2. Intercept (if enabled)
+        if *self.intercept.intercept_responses.read().await {
+            let (parts, body) = res.into_parts();
+            res = match try_buffer_body_capped(body, MATCH_REPLACE_MAX_BODY_BYTES).await {
+                Ok((buf, trailers)) => {
+                    let wire = serialize_response_wire(parts.status, &parts.headers, &buf);
+                    let id = random_hex(16).unwrap_or_else(|_| "resp".to_owned());
+                    let url = format!("{}{}", req_info.host, req_info.path);
+                    let _ = self.ws_tx.send(
+                        serde_json::json!({
+                            "type": "intercept_pending",
+                            "data": { "id": id, "kind": "response", "method": req_info.method, "url": url }
+                        })
+                        .to_string(),
+                    );
+                    let decision = self
+                        .intercept
+                        .pause_and_wait(PendingInterceptInfo {
+                            id,
+                            kind: "response".to_owned(),
+                            method: req_info.method.clone(),
+                            url,
+                            raw_b64: b64_encode(&wire),
+                        })
+                        .await;
+                    match decision {
+                        InterceptDecision::Drop => {
+                            return Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(hudsucker::Body::empty())
+                                .unwrap();
+                        }
+                        InterceptDecision::Forward {
+                            modified_raw: Some(edited),
+                        } => {
+                            if let Some((new_res, _)) =
+                                parse_edited_response(&edited, parts.version)
+                            {
+                                new_res
+                            } else {
+                                Response::from_parts(
+                                    parts,
+                                    bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                                )
+                            }
+                        }
+                        InterceptDecision::Forward { modified_raw: None } => Response::from_parts(
+                            parts,
+                            bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                        ),
+                    }
+                }
+                Err((frames, tail)) => {
+                    Response::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
+                }
+            };
+        }
+
+        // 3. TeeBody + offloaded spawn_blocking CAS compression
         let status = Some(res.status().as_u16() as i32);
         let resp_headers_json = Some(headers_to_json(res.headers()));
         let resp_mime = header_str(res.headers(), hyper::header::CONTENT_TYPE);
         let resp_encoding = header_str(res.headers(), hyper::header::CONTENT_ENCODING);
 
         let storage = self.storage.clone();
-        let cas_tmp = storage.cas().tmp_dir().to_path_buf();
         let sem = self.tee_semaphore.clone();
         let metrics = self.tee_metrics.clone();
         let (parts, body) = res.into_parts();
-        let tee = TeeBody::new(body, cas_tmp, sem, metrics, move |resp_comp| {
+        let tee = TeeBody::new(body, sem, metrics, move |resp_comp| {
             let req_comp = req_info.req_body.lock().unwrap().take();
-            let (req_hash, req_trunc, req_len) = persist_completion(&storage, req_comp);
-            let (resp_hash, resp_trunc, resp_len) = persist_completion(&storage, Some(resp_comp));
+            let storage_bg = storage.clone();
+            let latency_ms = req_info.started_at.elapsed().as_millis() as i64;
+            tokio::task::spawn_blocking(move || {
+                let (req_hash, req_trunc, req_len) =
+                    persist_completion_blocking(&storage_bg, req_comp);
+                let (resp_hash, resp_trunc, resp_len) =
+                    persist_completion_blocking(&storage_bg, Some(resp_comp));
 
-            let record = CaptureRecord {
-                ts_ms: req_info.ts_ms,
-                protocol: req_info.protocol,
-                host: req_info.host,
-                method: req_info.method,
-                path: req_info.path,
-                status,
-                latency_ms: req_info.started_at.elapsed().as_millis() as i64,
-                req_headers_json: req_info.req_headers_json,
-                resp_headers_json,
-                req_blob_hash: req_hash,
-                resp_blob_hash: resp_hash,
-                is_truncated: req_trunc || resp_trunc,
-            };
-            storage.ingest().try_send_capture(
-                record,
-                req_info.req_mime,
-                req_info.req_encoding,
-                resp_mime,
-                resp_encoding,
-                req_len + resp_len + 256,
-            );
+                let record = CaptureRecord {
+                    ts_ms: req_info.ts_ms,
+                    protocol: req_info.protocol,
+                    host: req_info.host,
+                    method: req_info.method,
+                    path: req_info.path,
+                    status,
+                    latency_ms,
+                    req_headers_json: req_info.req_headers_json,
+                    resp_headers_json,
+                    req_blob_hash: req_hash,
+                    resp_blob_hash: resp_hash,
+                    req_size_bytes: req_len,
+                    resp_size_bytes: resp_len,
+                    is_truncated: req_trunc || resp_trunc,
+                };
+                storage_bg.ingest().try_send_capture(
+                    record,
+                    req_info.req_mime,
+                    req_info.req_encoding,
+                    resp_mime,
+                    resp_encoding,
+                    req_len + resp_len + 256,
+                );
+            });
         });
         Response::from_parts(parts, tee.into_hudsucker_body())
     }
 }
 
-/// Starts the MITM proxy server on `127.0.0.1:<proxy_port>`.
+/// Starts the MITM proxy server on the configured `SocketAddr`.
 pub async fn start_proxy_server(
     addr: SocketAddr,
     ca: PushupCa,
     handler: PushupHttpHandler,
 ) -> Result<(), hudsucker::Error> {
+    let tls_cfg = build_tls_client_config(handler.config.insecure_upstream_tls);
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls_cfg)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+
     let proxy = hudsucker::Proxy::builder()
         .with_addr(addr)
         .with_ca(ca)
-        .with_rustls_connector(hudsucker::rustls::crypto::aws_lc_rs::default_provider())
+        .with_http_connector(connector)
         .with_http_handler(handler)
         .build()
         .expect("valid proxy config");
