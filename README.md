@@ -50,6 +50,15 @@ cargo build --release
 * `pushup export --out <file.parquet> [--source proxy|fuzzer|all] [--body-mode preview|full|hash-only] [--data-dir <path>]`
 * `pushup gc [--data-dir <path>]`
 
+## Benchmark (Observed on Local Linux `x86_64`)
+
+| Metric | `pushup v1.0.1` | `caido-cli 0.60.0` |
+| :--- | :--- | :--- |
+| **Release Binary Size** | `28.1 MB` | `134.2 MB` |
+| **Port-Ready Startup Time** | `20.5 ms` | `101.7 ms` |
+| **Idle RSS** | `12.9 MB` | `209.7 MB` |
+| **Post-200-Request RSS** | `13.8 MB` | `279.9 MB` |
+
 ## Terminology
 
 `pushup` uses standard security testing terminology across the CLI, REST/WS API, and Web UI:
