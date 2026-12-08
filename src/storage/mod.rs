@@ -15,6 +15,7 @@ use self::ingest::{spawn_ingest_actor, IngestHandle};
 
 const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_v1_0_2.sql");
+const MIGRATION_003: &str = include_str!("migrations/003_v1_0_3.sql");
 
 /// Lifecycle completeness state of a captured HTTP exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -99,6 +100,7 @@ pub struct CaptureSummary {
 pub enum FuzzRunStatus {
     Running,
     Completed,
+    CompletedWithErrors,
     Failed,
     Cancelled,
 }
@@ -184,6 +186,11 @@ impl StorageEngine {
         if version < 2 {
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_002}\nCOMMIT;"))?;
         }
+        if version < 3 {
+            init_conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_003}\nCOMMIT;"))?;
+            init_conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA foreign_key_check;")?;
+        }
         configure_connection(&init_conn)?;
         drop(init_conn);
 
@@ -206,20 +213,26 @@ impl StorageEngine {
     }
 
     /// Flushes queued writes, signals the ingest actor to stop, and joins the writer thread.
-    pub async fn shutdown(&self) {
-        let _ = self.ingest.flush().await;
+    pub async fn shutdown(&self) -> Result<(), String> {
+        let flush_res = self.ingest.flush().await;
         self.ingest.shutdown().await;
         let handle = self
             ._writer_thread
             .lock()
             .expect("writer mutex poisoned")
             .take();
-        if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.join();
+        let join_res = if let Some(h) = handle {
+            tokio::task::spawn_blocking(move || {
+                h.join()
+                    .map_err(|_| "ingest writer thread panicked".to_owned())
             })
-            .await;
-        }
+            .await
+            .map_err(|e| format!("shutdown join task failed: {e}"))?
+        } else {
+            Ok(())
+        };
+        flush_res?;
+        join_res
     }
 
     pub fn db_path(&self) -> &Path {
@@ -381,6 +394,13 @@ mod tests {
 
         // Orphaned blob within grace window is preserved; past grace window is swept unless lease active.
         let (orphan_hash, _) = engine.cas().store_bytes(b"orphan").unwrap();
+        let orphan_path = engine.cas().blob_path(&orphan_hash).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
         let conn = Connection::open(engine.db_path()).unwrap();
         conn.execute(
             "INSERT INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, 6, ?2)",

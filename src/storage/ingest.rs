@@ -612,10 +612,18 @@ fn flush_batch(
 }
 
 fn register_blob(conn: &Connection, hash: &str, size_bytes: usize, ts_ms: i64) -> bool {
-    conn.execute(
-        "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, ?2, ?3)",
-        params![hash, size_bytes as i64, ts_ms],
-    )
-    .map(|n| n > 0)
-    .unwrap_or(false)
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![hash, size_bytes as i64, ts_ms],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if !inserted {
+        let _ = conn.execute(
+            "UPDATE blobs SET created_at_ms = MAX(created_at_ms, ?2) WHERE hash = ?1",
+            params![hash, ts_ms],
+        );
+    }
+    inserted
 }

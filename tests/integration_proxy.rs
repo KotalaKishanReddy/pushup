@@ -17,12 +17,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Mutex, Semaphore};
 use tower::ServiceExt;
 
-use pushup::daemon::api::{build_router, AppState};
+use pushup::daemon::api::{build_router, AppState, FuzzTaskTracker};
 use pushup::daemon::auth::AuthState;
 use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
 use pushup::proxy::ca::PushupCa;
 use pushup::proxy::handler::InterceptDecision;
-use pushup::proxy::{start_proxy_server, ProxyConfig, PushupHttpHandler};
+use pushup::proxy::{
+    start_proxy_server, start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHandler,
+};
 use pushup::storage::{MatchReplaceRule, MatchReplaceTarget, StorageEngine};
 
 fn free_addr() -> SocketAddr {
@@ -76,6 +78,7 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
         insecure: false,
         global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
         fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_tracker: FuzzTaskTracker::default(),
         ws_tx,
     });
 
@@ -469,4 +472,65 @@ async fn live_proxy_blocks_loopback_when_allow_remote_without_loopback_flag() {
 
     let resp = send_proxy_http(proxy_addr, "http://127.0.0.1:9999/secret").await;
     assert!(resp.contains("403 Forbidden"), "expected 403 SSRF block, got: {resp}");
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_active_proxy_captures() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_router = Router::new().route("/ping", get(|| async { "pong_shutdown" }));
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(32);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "shutdown-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx,
+    );
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_handler = handler.clone();
+    let proxy_task = tokio::spawn(async move {
+        start_proxy_server_with_shutdown(proxy_addr, ca, server_handler, async move {
+            let _ = shutdown_rx.wait_for(|v| *v).await;
+        })
+        .await
+    });
+
+    for _ in 0..10 {
+        let resp = send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/ping")).await;
+        assert!(resp.contains("pong_shutdown"));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = proxy_task.await.unwrap();
+    handler.drain_cas_persists(Duration::from_secs(5)).await;
+    storage.shutdown().await.unwrap();
+    drop(handler);
+    drop(storage);
+
+    let reopened = StorageEngine::open(dir.path()).unwrap();
+    let complete_count: i64 = reopened
+        .with_reader(0, |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM requests WHERE capture_state = 'complete'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(complete_count, 10);
 }

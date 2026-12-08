@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -11,7 +12,7 @@ use axum::{Json, Router};
 use rusqlite::params;
 use rust_embed::Embed;
 use serde::Deserialize;
-use tokio::sync::{broadcast, watch, Mutex, Semaphore};
+use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
 
 use crate::fuzzer::{
     extract_marker_defaults, AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient,
@@ -29,6 +30,47 @@ use super::auth::{b64_decode, b64_encode, AuthState, SESSION_COOKIE_NAME};
 #[folder = "ui/"]
 struct UiAssets;
 
+#[derive(Clone, Default)]
+pub struct FuzzTaskTracker {
+    active: Arc<AtomicUsize>,
+    done: Arc<Notify>,
+}
+
+impl FuzzTaskTracker {
+    fn enter(&self) -> FuzzTaskGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        FuzzTaskGuard {
+            active: self.active.clone(),
+            done: self.done.clone(),
+        }
+    }
+
+    pub async fn wait_idle(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                if self.active.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                self.done.notified().await;
+            }
+        })
+        .await;
+    }
+}
+
+struct FuzzTaskGuard {
+    active: Arc<AtomicUsize>,
+    done: Arc<Notify>,
+}
+
+impl Drop for FuzzTaskGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.done.notify_waiters();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub auth: AuthState,
@@ -38,6 +80,7 @@ pub struct AppState {
     pub insecure: bool,
     pub global_fuzz_sem: Arc<Semaphore>,
     pub fuzz_cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    pub fuzz_tracker: FuzzTaskTracker,
     pub ws_tx: broadcast::Sender<String>,
 }
 
@@ -368,8 +411,10 @@ async fn post_fuzzer_run(
     let wordlists = body.wordlists;
     let concurrency = body.concurrency;
     let cancels = st.fuzz_cancels.clone();
+    let _task_guard = st.fuzz_tracker.enter();
 
     tokio::spawn(async move {
+        let _guard = _task_guard;
         engine
             .execute_run(FuzzJobSpec {
                 run_id,

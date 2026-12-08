@@ -440,6 +440,7 @@ impl FuzzerEngine {
         let status_str = match status {
             FuzzRunStatus::Running => "running",
             FuzzRunStatus::Completed => "completed",
+            FuzzRunStatus::CompletedWithErrors => "completed_with_errors",
             FuzzRunStatus::Failed => "failed",
             FuzzRunStatus::Cancelled => "cancelled",
         };
@@ -469,6 +470,7 @@ impl FuzzerEngine {
         let mut batch_bytes = 0usize;
         let mut completed = 0usize;
         let mut persisted = 0usize;
+        let mut attempt_errors = 0usize;
         let mut cancelled = *spec.cancel_rx.borrow();
         let mut persist_failed = false;
 
@@ -550,6 +552,9 @@ impl FuzzerEngine {
                     match res {
                         Some(Ok(Some(rec))) => {
                             completed += 1;
+                            if rec.error_text.is_some() {
+                                attempt_errors += 1;
+                            }
                             batch_bytes += rec.payload_json.len() + rec.resp_len.min(1024);
                             batch.push(rec);
                             if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
@@ -566,7 +571,14 @@ impl FuzzerEngine {
                                         join_set.abort_all();
                                     }
                                 }
-                                self.emit_progress(spec.run_id, completed, total, persisted, "running");
+                                self.emit_progress(
+                                    spec.run_id,
+                                    completed,
+                                    total,
+                                    persisted,
+                                    attempt_errors,
+                                    "running",
+                                );
                             }
                         }
                         Some(Err(_)) if !cancelled => {
@@ -595,17 +607,27 @@ impl FuzzerEngine {
             persist_failed = true;
         }
 
-        let (final_status, status_str) = if cancelled {
+        let (final_status, mut status_str) = if cancelled {
             (FuzzRunStatus::Cancelled, "cancelled")
         } else if persist_failed {
             (FuzzRunStatus::Failed, "failed")
+        } else if attempt_errors > 0 {
+            (FuzzRunStatus::CompletedWithErrors, "completed_with_errors")
         } else {
             (FuzzRunStatus::Completed, "completed")
         };
         if let Err(e) = self.update_run_status(spec.run_id, final_status) {
             eprintln!("WARNING: failed to update fuzz run {} status: {e}", spec.run_id);
+            status_str = "failed";
         }
-        self.emit_progress(spec.run_id, completed, total, persisted, status_str);
+        self.emit_progress(
+            spec.run_id,
+            completed,
+            total,
+            persisted,
+            attempt_errors,
+            status_str,
+        );
     }
 
     fn emit_progress(
@@ -614,6 +636,7 @@ impl FuzzerEngine {
         completed: usize,
         total: usize,
         persisted: usize,
+        attempt_errors: usize,
         status: &str,
     ) {
         if let Some(ws) = &self.ws_tx {
@@ -625,6 +648,7 @@ impl FuzzerEngine {
                         "completed": completed,
                         "total": total,
                         "persisted": persisted,
+                        "attempt_errors": attempt_errors,
                         "status": status
                     }
                 })

@@ -52,6 +52,7 @@ impl CasStore {
         let hash_hex = blake3::hash(raw).to_hex().to_string();
         let dest = self.blob_path(&hash_hex)?;
         if dest.exists() {
+            touch_blob(&dest);
             return Ok((hash_hex, raw.len()));
         }
         if let Some(parent) = dest.parent() {
@@ -63,7 +64,10 @@ impl CasStore {
         tmp.flush()?;
         match tmp.persist(&dest) {
             Ok(_) => Ok((hash_hex, raw.len())),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((hash_hex, raw.len())),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                touch_blob(&dest);
+                Ok((hash_hex, raw.len()))
+            }
             Err(e) => Err(e.error),
         }
     }
@@ -72,6 +76,7 @@ impl CasStore {
     pub fn promote_temp_zst(&self, tmp_path: &Path, hash_hex: &str) -> io::Result<()> {
         let dest = self.blob_path(hash_hex)?;
         if dest.exists() {
+            touch_blob(&dest);
             let _ = fs::remove_file(tmp_path);
             return Ok(());
         }
@@ -81,6 +86,7 @@ impl CasStore {
         match fs::rename(tmp_path, &dest) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                touch_blob(&dest);
                 let _ = fs::remove_file(tmp_path);
                 Ok(())
             }
@@ -105,14 +111,36 @@ impl CasStore {
         Ok(out)
     }
 
-    /// Deletes a stored blob file if it exists.
-    pub fn delete_blob(&self, hash_hex: &str) -> io::Result<bool> {
+    /// Deletes a stored blob file if it exists and its modification time is older than `grace`.
+    pub fn delete_blob_if_older_than(
+        &self,
+        hash_hex: &str,
+        grace: std::time::Duration,
+    ) -> io::Result<bool> {
         let path = self.blob_path(hash_hex)?;
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+                if age < grace {
+                    return Ok(false);
+                }
+            }
+        }
         match fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+fn touch_blob(path: &Path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
     }
 }
 

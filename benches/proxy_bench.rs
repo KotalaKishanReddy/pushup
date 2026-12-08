@@ -29,6 +29,15 @@ fn read_vm_hwm_kb() -> Option<u64> {
     None
 }
 
+fn gen_incompressible_body(id: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; 512];
+    blake3::Hasher::new()
+        .update(&id.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut buf);
+    buf
+}
+
 async fn send_once(proxy_addr: SocketAddr, upstream_addr: SocketAddr, idx: usize) -> Duration {
     let start = Instant::now();
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
@@ -51,13 +60,9 @@ fn main() {
     rt.block_on(async {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
-        let padding = "x".repeat(480);
         let upstream_router = Router::new().route(
             "/bench/{id}",
-            get(move |Path(id): Path<usize>| {
-                let pad = padding.clone();
-                async move { format!("pushup_bench_{id:06}_{pad}") }
-            }),
+            get(|Path(id): Path<usize>| async move { gen_incompressible_body(id) }),
         );
         tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, upstream_router).await;
@@ -81,6 +86,7 @@ fn main() {
             storage.clone(),
             ws_tx,
         );
+        let drain_handler = handler.clone();
         tokio::spawn(async move {
             let _ = start_proxy_server(proxy_addr, ca, handler).await;
         });
@@ -110,26 +116,46 @@ fn main() {
             sent += batch_n;
         }
 
-        // Wait for all background CAS writes and SQLite WAL commits before stopping the throughput timer
-        let mut complete_count = 0i64;
-        for _ in 0..200 {
-            storage.ingest().flush().await.unwrap();
-            complete_count = storage
-                .with_reader(0, |c| {
-                    c.query_row(
-                        "SELECT COUNT(*) FROM requests WHERE capture_state = 'complete'",
-                        [],
-                        |r| r.get(0),
-                    )
-                })
-                .unwrap();
-            if complete_count as usize >= TOTAL_REQS {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        drain_handler.drain_cas_persists(Duration::from_secs(10)).await;
+        storage.ingest().flush().await.unwrap();
         let persisted_wall = wall_start.elapsed();
+
+        let complete_count: i64 = storage
+            .with_reader(0, |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM requests WHERE capture_state = 'complete'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
         assert_eq!(complete_count, TOTAL_REQS as i64);
+
+        // Verify byte-for-byte CAS body integrity against the deterministic XOF payload
+        let rows: Vec<(String, String)> = storage
+            .with_reader(0, |c| {
+                let mut stmt =
+                    c.prepare("SELECT path, resp_blob_hash FROM requests ORDER BY id ASC")?;
+                let list = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                Ok(list)
+            })
+            .unwrap();
+        assert_eq!(rows.len(), TOTAL_REQS);
+        for (path, hash) in rows {
+            let id: usize = path
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let stored = storage.cas().read_bytes(&hash).unwrap();
+            assert_eq!(stored, gen_incompressible_body(id));
+        }
 
         latencies_us.sort_unstable();
         let p50 = latencies_us[TOTAL_REQS / 2] as f64 / 1000.0;
@@ -138,12 +164,14 @@ fn main() {
         let rps = TOTAL_REQS as f64 / persisted_wall.as_secs_f64();
         let peak_rss_mb = read_vm_hwm_kb().map(|kb| kb as f64 / 1024.0).unwrap_or(0.0);
 
-        println!("proxy_bench (N={TOTAL_REQS} unique ~500B bodies, concurrency={CONCURRENCY}):");
+        println!(
+            "proxy_bench (N={TOTAL_REQS} incompressible 512B bodies, concurrency={CONCURRENCY}):"
+        );
         println!("  Persisted RPS: {rps:.1} req/s");
         println!("  Latency P50:   {p50:.2} ms");
         println!("  Latency P95:   {p95:.2} ms");
         println!("  Latency P99:   {p99:.2} ms");
         println!("  Peak RSS:      {peak_rss_mb:.2} MB (VmHWM)");
-        println!("  Complete:      {complete_count}/{TOTAL_REQS} (loss=0.00%)");
+        println!("  Verified:      {complete_count}/{TOTAL_REQS} (loss=0.00%, 100% CAS verified)");
     });
 }

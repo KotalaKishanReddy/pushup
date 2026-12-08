@@ -50,6 +50,9 @@ struct InFlightRequest {
     req_body: Arc<Mutex<Option<TeeCompletion>>>,
 }
 
+/// Maximum concurrent `spawn_blocking` CAS persistence tasks.
+pub const CAS_PERSIST_CONCURRENCY: usize = 64;
+
 /// Live `hudsucker::HttpHandler` wiring `Scope`, `Match & Replace`, `Intercept`, `TeeBody`,
 /// and `StorageEngine` capture ingestion.
 #[derive(Clone)]
@@ -82,12 +85,22 @@ impl PushupHttpHandler {
             match_replace_rules: Arc::new(RwLock::new(initial_mr)),
             intercept: InterceptState::default(),
             tee_semaphore: Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES)),
-            cas_persist_sem: Arc::new(Semaphore::new(64)),
+            cas_persist_sem: Arc::new(Semaphore::new(CAS_PERSIST_CONCURRENCY)),
             tee_metrics: Arc::new(TeeMetrics::default()),
             mr_budget: MatchReplaceBudget::default(),
             ws_tx,
             in_flight: None,
         }
+    }
+
+    /// Waits up to `timeout` for all in-flight `spawn_blocking` CAS persistence tasks to finish.
+    pub async fn drain_cas_persists(&self, timeout: std::time::Duration) {
+        let _ = tokio::time::timeout(
+            timeout,
+            self.cas_persist_sem
+                .acquire_many(CAS_PERSIST_CONCURRENCY as u32),
+        )
+        .await;
     }
 }
 

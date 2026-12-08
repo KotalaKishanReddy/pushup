@@ -277,13 +277,57 @@ async fn migration_v1_to_v2_backfills_truncated_capture_state() {
             Ok((ver, state))
         })
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
     assert_eq!(state, "truncated");
+}
+
+#[tokio::test]
+async fn migration_v2_to_v3_allows_completed_with_errors_preserving_fk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pushup.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../src/storage/migrations/001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../src/storage/migrations/002_v1_0_2.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO fuzz_runs (id, name, target_url, created_at_ms, status)
+             VALUES (1, 'old', 'http://127.0.0.1', 1, 'completed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fuzz_attempts (run_id, ts_ms, payload_json, status, resp_len, latency_ms)
+             VALUES (1, 1, '[]', 200, 0, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let ver: i64 = engine
+        .with_reader(0, |c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(ver, 3);
+
+    let fuzzer = pushup::fuzzer::FuzzerEngine::new(
+        std::sync::Arc::new(engine),
+        false,
+        None,
+        std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+    );
+    let run_id = fuzzer
+        .create_run("err-run", "http://127.0.0.1", None)
+        .unwrap();
+    fuzzer
+        .update_run_status(run_id, pushup::storage::FuzzRunStatus::CompletedWithErrors)
+        .unwrap();
 }
 
 #[tokio::test]
 async fn storage_shutdown_flushes_and_joins_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StorageEngine::open(dir.path()).unwrap();
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

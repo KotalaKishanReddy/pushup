@@ -634,6 +634,13 @@ impl InterceptState {
             .collect()
     }
 
+    pub async fn cancel_all_and_drop(&self) {
+        let mut map = self.pending.lock().await;
+        for (_, entry) in map.drain() {
+            let _ = entry.tx.send(InterceptDecision::Drop);
+        }
+    }
+
     pub async fn resolve(&self, id: &str, decision: InterceptDecision) -> bool {
         if let Some(entry) = self.pending.lock().await.remove(id) {
             let _ = entry.tx.send(decision);

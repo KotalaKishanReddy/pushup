@@ -3,10 +3,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{broadcast, Mutex, Semaphore};
 
-use pushup::daemon::api::{build_router, AppState};
+use pushup::daemon::api::{build_router, AppState, FuzzTaskTracker};
 use pushup::daemon::auth::{random_hex, AuthState};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
 use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
@@ -15,7 +17,7 @@ use pushup::proxy::{start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHan
 use pushup::storage::StorageEngine;
 
 #[derive(Parser)]
-#[command(name = "pushup", version = "1.0.2", about = "Low-memory Rust web/API security proxy & fuzzer")]
+#[command(name = "pushup", version = "1.0.3", about = "Low-memory Rust web/API security proxy & fuzzer")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -131,6 +133,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
 
             let storage_for_shutdown = storage.clone();
+            let fuzz_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let fuzz_cancels_for_shutdown = fuzz_cancels.clone();
+            let fuzz_tracker = FuzzTaskTracker::default();
+            let fuzz_tracker_for_shutdown = fuzz_tracker.clone();
+            let handler_for_shutdown = handler.clone();
             let state = AppState {
                 auth,
                 storage,
@@ -138,14 +145,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 replay_client: ReplayClient::new(insecure),
                 insecure,
                 global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
-                fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+                fuzz_cancels,
+                fuzz_tracker,
                 ws_tx,
             };
 
             let proxy_addr = SocketAddr::new(bind, proxy_port);
             let ui_addr = SocketAddr::new(bind, ui_port);
 
-            println!("pushup v1.0.2 started");
+            println!("pushup v1.0.3 started");
             println!("  Proxy:   http://{proxy_addr}");
             println!("  Root CA: {}", ca_crt.display());
             println!("  Web UI:  http://{ui_addr}/#bootstrap={bootstrap}");
@@ -153,9 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (shutdown_tx, _) = tokio::sync::watch::channel(false);
             let mut proxy_rx = shutdown_tx.subscribe();
             let mut ui_rx = shutdown_tx.subscribe();
+            let intercept_for_shutdown = handler_for_shutdown.intercept.clone();
             tokio::spawn(async move {
                 shutdown_signal().await;
                 eprintln!("Shutting down pushup gracefully...");
+                for tx in fuzz_cancels_for_shutdown.lock().await.values() {
+                    let _ = tx.send(true);
+                }
+                intercept_for_shutdown.cancel_all_and_drop().await;
                 let _ = shutdown_tx.send(true);
             });
 
@@ -170,7 +183,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
 
             let (proxy_res, ui_res) = tokio::join!(proxy_fut, ui_fut);
-            storage_for_shutdown.shutdown().await;
+            fuzz_tracker_for_shutdown
+                .wait_idle(Duration::from_secs(5))
+                .await;
+            handler_for_shutdown
+                .drain_cas_persists(Duration::from_secs(5))
+                .await;
+            storage_for_shutdown.shutdown().await?;
             proxy_res?;
             ui_res?;
         }

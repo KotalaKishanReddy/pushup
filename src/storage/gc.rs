@@ -74,8 +74,9 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
     }
     tx.commit()?;
 
+    let grace = Duration::from_millis(GC_GRACE_WINDOW_MS as u64);
     for hash in &hashes {
-        match cas.delete_blob(hash) {
+        match cas.delete_blob_if_older_than(hash, grace) {
             Ok(true) => stats.cas_files_removed += 1,
             Ok(false) => {}
             Err(_) => stats.cas_delete_errors += 1,

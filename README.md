@@ -24,7 +24,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 -v pushup-data:/da
 Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):
 
 ```bash
-tar -xzf pushup-v1.0.2-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf pushup-v1.0.3-x86_64-unknown-linux-gnu.tar.gz
 ./pushup start
 ```
 
@@ -54,7 +54,7 @@ cargo build --release
 * `pushup export --out <file.parquet> [--source proxy|fuzzer|all] [--body-mode preview|full|hash-only] [--data-dir <path>]`
 * `pushup gc [--data-dir <path>]`
 
-## Reproducible Benchmark (`v1.0.2`)
+## Reproducible Benchmark (`v1.0.3`)
 
 Run the in-process proxy + SQLite WAL + CAS benchmark locally:
 
@@ -62,14 +62,14 @@ Run the in-process proxy + SQLite WAL + CAS benchmark locally:
 cargo bench --bench proxy_bench
 ```
 
-Measured on Linux `x86_64` (`N = 2000` unique ~500B HTTP responses, `concurrency = 16`, release/bench profile, including full CAS Zstd + SQLite WAL drain):
+Measured on Linux `x86_64` (`N = 2000` incompressible 512B BLAKE3-XOF HTTP responses, `concurrency = 16`, release/bench profile, including full CAS Zstd + SQLite WAL drain and 100% byte-for-byte CAS verification):
 
 | Metric | Measured (`proxy_bench`) |
 | :--- | :--- |
-| **Persisted Throughput** | `13,419.9 req/s` |
-| **Latency (P50 / P95 / P99)** | `0.58 ms` / `1.06 ms` / `1.43 ms` |
-| **Peak Process RSS (`VmHWM`)** | `67.50 MB` (includes in-process upstream + proxy + load tasks) |
-| **Complete (`capture_state = 'complete'`)** | `2000 / 2000` (`0.00%` loss) |
+| **Persisted Throughput** | `19,707.1 req/s` |
+| **Latency (P50 / P95 / P99)** | `0.47 ms` / `0.81 ms` / `1.20 ms` |
+| **Peak Process RSS (`VmHWM`)** | `41.45 MB` (includes in-process upstream + proxy + load tasks) |
+| **Complete & CAS Verified** | `2000 / 2000` (`0.00%` loss, `100%` byte-for-byte verified) |
 
 ### Legacy Comparison (`v1.0.1` vs `caido-cli 0.60.0`)
 
