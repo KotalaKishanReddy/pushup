@@ -538,6 +538,19 @@ pub async fn start_proxy_server(
     ca: PushupCa,
     handler: PushupHttpHandler,
 ) -> Result<(), hudsucker::Error> {
+    start_proxy_server_with_shutdown(addr, ca, handler, std::future::pending()).await
+}
+
+/// Starts the MITM proxy server with an explicit graceful-shutdown future.
+pub async fn start_proxy_server_with_shutdown<F>(
+    addr: SocketAddr,
+    ca: PushupCa,
+    handler: PushupHttpHandler,
+    shutdown: F,
+) -> Result<(), hudsucker::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let tls_cfg = build_tls_client_config(handler.config.insecure_upstream_tls);
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls_cfg)
@@ -551,6 +564,7 @@ pub async fn start_proxy_server(
         .with_ca(ca)
         .with_http_connector(connector)
         .with_http_handler(handler)
+        .with_graceful_shutdown(shutdown)
         .build()
         .expect("valid proxy config");
     proxy.start().await

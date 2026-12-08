@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::extract::Path;
 use axum::routing::get;
 use axum::Router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,14 +29,14 @@ fn read_vm_hwm_kb() -> Option<u64> {
     None
 }
 
-async fn send_once(proxy_addr: SocketAddr, upstream_addr: SocketAddr) -> Duration {
+async fn send_once(proxy_addr: SocketAddr, upstream_addr: SocketAddr, idx: usize) -> Duration {
     let start = Instant::now();
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     let req = format!(
-        "GET http://{upstream_addr}/bench HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        "GET http://{upstream_addr}/bench/{idx} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::with_capacity(256);
+    let mut buf = Vec::with_capacity(1024);
     stream.read_to_end(&mut buf).await.unwrap();
     assert!(buf.windows(6).any(|w| w == b"200 OK"));
     start.elapsed()
@@ -50,7 +51,14 @@ fn main() {
     rt.block_on(async {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_router = Router::new().route("/bench", get(|| async { "pushup_bench_ok" }));
+        let padding = "x".repeat(480);
+        let upstream_router = Router::new().route(
+            "/bench/{id}",
+            get(move |Path(id): Path<usize>| {
+                let pad = padding.clone();
+                async move { format!("pushup_bench_{id:06}_{pad}") }
+            }),
+        );
         tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, upstream_router).await;
         });
@@ -77,7 +85,6 @@ fn main() {
             let _ = start_proxy_server(proxy_addr, ca, handler).await;
         });
 
-        // Wait until proxy port accepts connections
         loop {
             if TcpStream::connect(proxy_addr).await.is_ok() {
                 break;
@@ -94,45 +101,49 @@ fn main() {
         while sent < TOTAL_REQS {
             let batch_n = (TOTAL_REQS - sent).min(CONCURRENCY);
             let mut set = tokio::task::JoinSet::new();
-            for _ in 0..batch_n {
-                set.spawn(send_once(proxy_addr, upstream_addr));
+            for offset in 0..batch_n {
+                set.spawn(send_once(proxy_addr, upstream_addr, sent + offset));
             }
             while let Some(res) = set.join_next().await {
                 latencies_us.push(res.unwrap().as_micros() as u64);
             }
             sent += batch_n;
         }
-        let wall = wall_start.elapsed();
 
-        // Wait briefly for background CAS + ingest flush
-        for _ in 0..40 {
+        // Wait for all background CAS writes and SQLite WAL commits before stopping the throughput timer
+        let mut complete_count = 0i64;
+        for _ in 0..200 {
             storage.ingest().flush().await.unwrap();
-            let count: i64 = storage
-                .with_reader(0, |c| c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0)))
+            complete_count = storage
+                .with_reader(0, |c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM requests WHERE capture_state = 'complete'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
                 .unwrap();
-            if count as usize >= TOTAL_REQS {
+            if complete_count as usize >= TOTAL_REQS {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let persisted: i64 = storage
-            .with_reader(0, |c| c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0)))
-            .unwrap();
+        let persisted_wall = wall_start.elapsed();
+        assert_eq!(complete_count, TOTAL_REQS as i64);
 
         latencies_us.sort_unstable();
         let p50 = latencies_us[TOTAL_REQS / 2] as f64 / 1000.0;
         let p95 = latencies_us[(TOTAL_REQS * 95) / 100] as f64 / 1000.0;
         let p99 = latencies_us[(TOTAL_REQS * 99) / 100] as f64 / 1000.0;
-        let rps = TOTAL_REQS as f64 / wall.as_secs_f64();
-        let loss_pct = ((TOTAL_REQS as i64 - persisted).max(0) as f64 / TOTAL_REQS as f64) * 100.0;
+        let rps = TOTAL_REQS as f64 / persisted_wall.as_secs_f64();
         let peak_rss_mb = read_vm_hwm_kb().map(|kb| kb as f64 / 1024.0).unwrap_or(0.0);
 
-        println!("proxy_bench (N={TOTAL_REQS}, concurrency={CONCURRENCY}):");
-        println!("  RPS:          {rps:.1} req/s");
-        println!("  Latency P50:  {p50:.2} ms");
-        println!("  Latency P95:  {p95:.2} ms");
-        println!("  Latency P99:  {p99:.2} ms");
-        println!("  Peak RSS:     {peak_rss_mb:.2} MB (VmHWM)");
-        println!("  Persisted:    {persisted}/{TOTAL_REQS} (loss={loss_pct:.2}%)");
+        println!("proxy_bench (N={TOTAL_REQS} unique ~500B bodies, concurrency={CONCURRENCY}):");
+        println!("  Persisted RPS: {rps:.1} req/s");
+        println!("  Latency P50:   {p50:.2} ms");
+        println!("  Latency P95:   {p95:.2} ms");
+        println!("  Latency P99:   {p99:.2} ms");
+        println!("  Peak RSS:      {peak_rss_mb:.2} MB (VmHWM)");
+        println!("  Complete:      {complete_count}/{TOTAL_REQS} (loss=0.00%)");
     });
 }

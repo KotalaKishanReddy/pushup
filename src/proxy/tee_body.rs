@@ -39,7 +39,7 @@ pub struct TeeCompletion {
 /// Non-blocking `http_body::Body` adapter that tees `Frame::Data` into a semaphore-bounded
 /// buffer while forwarding `Frame::Data` and `Frame::Trailers` downstream immediately.
 /// CAS Zstd compression and file I/O are offloaded to `spawn_blocking` after completion.
-pub struct TeeBody<B> {
+pub struct TeeBody<B: HttpBody> {
     inner: B,
     semaphore: Arc<Semaphore>,
     metrics: Arc<TeeMetrics>,
@@ -52,7 +52,7 @@ pub struct TeeBody<B> {
     on_complete: Option<Box<dyn FnOnce(TeeCompletion) + Send + Sync>>,
 }
 
-impl<B> TeeBody<B> {
+impl<B: HttpBody> TeeBody<B> {
     pub fn new<F>(
         inner: B,
         semaphore: Arc<Semaphore>,
@@ -199,9 +199,13 @@ where
     }
 }
 
-impl<B> Drop for TeeBody<B> {
+impl<B: HttpBody> Drop for TeeBody<B> {
     fn drop(&mut self) {
         if !self.finished {
+            if !self.inner.is_end_stream() {
+                self.stream_error = true;
+                self.drop_capture();
+            }
             self.finish();
         }
     }
@@ -287,6 +291,34 @@ mod tests {
             GLOBAL_CAPTURE_BUDGET_BYTES - 4096
         );
         drop(result.lock().unwrap().take());
+        assert_eq!(sem.available_permits(), GLOBAL_CAPTURE_BUDGET_BYTES);
+    }
+
+    #[tokio::test]
+    async fn tee_body_drop_unfinished_marks_stream_error_and_releases_permits() {
+        let sem = Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES));
+        let metrics = Arc::new(TeeMetrics::default());
+        let result = Arc::new(Mutex::new(None));
+        let result_clone = result.clone();
+
+        let frames: Vec<Result<Frame<Bytes>, hudsucker::Error>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"part1"))),
+            Ok(Frame::data(Bytes::from_static(b"part2"))),
+        ];
+        let stream_body = StreamBody::new(hudsucker::futures::stream::iter(frames));
+        let mut tee = TeeBody::new(stream_body, sem.clone(), metrics, move |comp| {
+            *result_clone.lock().unwrap() = Some(comp);
+        });
+
+        // Poll only the first frame, then drop TeeBody before EOF
+        let first = tee.frame().await;
+        assert!(first.is_some());
+        drop(tee);
+
+        let comp = result.lock().unwrap().take().unwrap();
+        assert!(comp.stream_error);
+        assert!(matches!(comp.payload, CapturedPayload::Dropped));
+        drop(comp);
         assert_eq!(sem.available_permits(), GLOBAL_CAPTURE_BUDGET_BYTES);
     }
 }

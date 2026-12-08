@@ -505,12 +505,17 @@ impl FuzzerEngine {
                     {
                         Ok(resp) => {
                             let resp_len = resp.body.len();
-                            let hash = tokio::task::spawn_blocking(move || {
-                                cas.store_bytes(&resp.body).ok().map(|(h, _)| h)
+                            let (hash, error_text) = match tokio::task::spawn_blocking(move || {
+                                cas.store_bytes(&resp.body)
+                                    .map(|(h, _)| h)
+                                    .map_err(|e| format!("cas write failed: {e}"))
                             })
                             .await
-                            .ok()
-                            .flatten();
+                            {
+                                Ok(Ok(h)) => (Some(h), None),
+                                Ok(Err(e)) => (None, Some(e)),
+                                Err(join_err) => (None, Some(format!("cas task failed: {join_err}"))),
+                            };
                             Some(FuzzAttemptRecord {
                                 run_id,
                                 ts_ms,
@@ -519,7 +524,7 @@ impl FuzzerEngine {
                                 resp_len,
                                 latency_ms: resp.latency_ms,
                                 resp_blob_hash: hash,
-                                error_text: None,
+                                error_text,
                             })
                         }
                         Err(err) => Some(FuzzAttemptRecord {
@@ -542,26 +547,32 @@ impl FuzzerEngine {
 
             tokio::select! {
                 res = join_set.join_next() => {
-                    if let Some(Ok(Some(rec))) = res {
-                        completed += 1;
-                        batch_bytes += rec.payload_json.len() + rec.resp_len.min(1024);
-                        batch.push(rec);
-                        if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
-                            let to_send = std::mem::take(&mut batch);
-                            batch_bytes = 0;
-                            let ingest = self.storage.ingest().clone();
-                            tokio::select! {
-                                res = ingest.send_fuzz_batch_ack(to_send) => match res {
-                                    Ok(n) => persisted += n,
-                                    Err(_) => persist_failed = true,
-                                },
-                                _ = spec.cancel_rx.changed(), if !cancelled => {
-                                    cancelled = true;
-                                    join_set.abort_all();
+                    match res {
+                        Some(Ok(Some(rec))) => {
+                            completed += 1;
+                            batch_bytes += rec.payload_json.len() + rec.resp_len.min(1024);
+                            batch.push(rec);
+                            if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
+                                let to_send = std::mem::take(&mut batch);
+                                batch_bytes = 0;
+                                let ingest = self.storage.ingest().clone();
+                                tokio::select! {
+                                    res = ingest.send_fuzz_batch_ack(to_send) => match res {
+                                        Ok(n) => persisted += n,
+                                        Err(_) => persist_failed = true,
+                                    },
+                                    _ = spec.cancel_rx.changed(), if !cancelled => {
+                                        cancelled = true;
+                                        join_set.abort_all();
+                                    }
                                 }
+                                self.emit_progress(spec.run_id, completed, total, persisted, "running");
                             }
-                            self.emit_progress(spec.run_id, completed, total, persisted, "running");
                         }
+                        Some(Err(_)) if !cancelled => {
+                            persist_failed = true;
+                        }
+                        _ => {}
                     }
                 }
                 _ = spec.cancel_rx.changed(), if !cancelled => {
@@ -580,7 +591,7 @@ impl FuzzerEngine {
         if self.storage.ingest().flush().await.is_err() {
             persist_failed = true;
         }
-        if !cancelled && persisted != completed {
+        if !cancelled && (persisted != completed || completed != total) {
             persist_failed = true;
         }
 
@@ -591,7 +602,9 @@ impl FuzzerEngine {
         } else {
             (FuzzRunStatus::Completed, "completed")
         };
-        let _ = self.update_run_status(spec.run_id, final_status);
+        if let Err(e) = self.update_run_status(spec.run_id, final_status) {
+            eprintln!("WARNING: failed to update fuzz run {} status: {e}", spec.run_id);
+        }
         self.emit_progress(spec.run_id, completed, total, persisted, status_str);
     }
 

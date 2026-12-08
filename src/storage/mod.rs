@@ -154,7 +154,7 @@ pub struct StorageEngine {
     cas: CasStore,
     ingest: IngestHandle,
     readers: Vec<Arc<Mutex<Connection>>>,
-    _writer_thread: Option<JoinHandle<()>>,
+    _writer_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StorageEngine {
@@ -201,8 +201,25 @@ impl StorageEngine {
             cas,
             ingest,
             readers,
-            _writer_thread: Some(writer_thread),
+            _writer_thread: Mutex::new(Some(writer_thread)),
         })
+    }
+
+    /// Flushes queued writes, signals the ingest actor to stop, and joins the writer thread.
+    pub async fn shutdown(&self) {
+        let _ = self.ingest.flush().await;
+        self.ingest.shutdown().await;
+        let handle = self
+            ._writer_thread
+            .lock()
+            .expect("writer mutex poisoned")
+            .take();
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = h.join();
+            })
+            .await;
+        }
     }
 
     pub fn db_path(&self) -> &Path {

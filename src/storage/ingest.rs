@@ -180,6 +180,11 @@ impl IngestHandle {
             .map_err(|_| "writer dropped flush reply".to_owned())?
     }
 
+    /// Signals the single-writer actor to exit after draining pending writes.
+    pub async fn shutdown(&self) {
+        let _ = self.tx.send(WriteCmd::Shutdown).await;
+    }
+
     /// Returns shared ingestion metrics.
     pub fn metrics(&self) -> &Arc<IngestMetrics> {
         &self.metrics

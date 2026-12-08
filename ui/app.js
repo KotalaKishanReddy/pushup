@@ -236,7 +236,7 @@ async function connectWebSocket() {
       if (!d) return;
       if (activeFuzzRunId === null || d.run_id === activeFuzzRunId) {
         document.getElementById('fuzz-status').textContent =
-          `Run #${d.run_id}: ${d.status} (${d.completed}/${d.total ?? '?'})`;
+          `Run #${d.run_id}: ${d.status} (${d.completed}/${d.total ?? '?'}, persisted: ${d.persisted ?? 0})`;
         if (d.status !== 'running') {
           document.getElementById('btn-fuzz-cancel').disabled = true;
         }

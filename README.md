@@ -62,14 +62,14 @@ Run the in-process proxy + SQLite WAL + CAS benchmark locally:
 cargo bench --bench proxy_bench
 ```
 
-Measured on Linux `x86_64` (`N = 2000` live HTTP requests, `concurrency = 16`, release/bench profile):
+Measured on Linux `x86_64` (`N = 2000` unique ~500B HTTP responses, `concurrency = 16`, release/bench profile, including full CAS Zstd + SQLite WAL drain):
 
 | Metric | Measured (`proxy_bench`) |
 | :--- | :--- |
-| **Throughput** | `27,537.6 req/s` |
-| **Latency (P50 / P95 / P99)** | `0.39 ms` / `0.54 ms` / `0.72 ms` |
-| **Peak RSS (`VmHWM`)** | `21.88 MB` |
-| **Persisted / Loss Rate** | `2000 / 2000` (`0.00%` loss) |
+| **Persisted Throughput** | `13,419.9 req/s` |
+| **Latency (P50 / P95 / P99)** | `0.58 ms` / `1.06 ms` / `1.43 ms` |
+| **Peak Process RSS (`VmHWM`)** | `67.50 MB` (includes in-process upstream + proxy + load tasks) |
+| **Complete (`capture_state = 'complete'`)** | `2000 / 2000` (`0.00%` loss) |
 
 ### Legacy Comparison (`v1.0.1` vs `caido-cli 0.60.0`)
 
@@ -87,7 +87,7 @@ Measured on Linux `x86_64` (`N = 2000` live HTTP requests, `concurrency = 16`, r
 `pushup` uses standard security testing terminology across the CLI, REST/WS API, and Web UI:
 `Proxy`, `Intercept`, `History`, `Replay`, `Fuzzer`, `Match & Replace`, and `Scope`.
 
-## Apache Parquet Schema (`schema_version = "1"`)
+## Apache Parquet Schema (`schema_version = "2"`)
 
 Exports are Zstd-compressed Parquet files readable directly by DuckDB, Polars, or Python:
-`id`, `ts_ms`, `source`, `run_id`, `protocol`, `host`, `method`, `path`, `status`, `latency_ms`, `req_headers_json`, `resp_headers_json`, `req_body`, `resp_body`, `req_blob_hash`, `resp_blob_hash`, `payload_json`, `error_text`, `tags_json`, `is_truncated`.
+`id`, `ts_ms`, `source`, `run_id`, `protocol`, `host`, `method`, `path`, `status`, `latency_ms`, `req_headers_json`, `resp_headers_json`, `req_body`, `resp_body`, `req_blob_hash`, `resp_blob_hash`, `payload_json`, `error_text`, `tags_json`, `is_truncated`, `capture_state`.

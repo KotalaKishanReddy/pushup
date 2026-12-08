@@ -73,6 +73,11 @@ async fn end_to_end_fts5_search_and_parquet_export() {
 
     let reader = SerializedFileReader::new(File::open(&out_parquet).unwrap()).unwrap();
     assert_eq!(reader.metadata().file_metadata().num_rows(), 1);
+    let schema = reader.metadata().file_metadata().schema_descr();
+    assert!(
+        (0..schema.num_columns()).any(|i| schema.column(i).name() == "capture_state"),
+        "Parquet export must include capture_state column"
+    );
 }
 
 #[tokio::test]
@@ -274,4 +279,11 @@ async fn migration_v1_to_v2_backfills_truncated_capture_state() {
         .unwrap();
     assert_eq!(ver, 2);
     assert_eq!(state, "truncated");
+}
+
+#[tokio::test]
+async fn storage_shutdown_flushes_and_joins_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    engine.shutdown().await;
 }

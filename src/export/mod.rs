@@ -54,10 +54,10 @@ pub struct ExportStats {
     pub row_groups_flushed: usize,
 }
 
-/// Builds the 20-column Arrow `Schema` with `schema_version = "1"` metadata.
+/// Builds the 21-column Arrow `Schema` with `schema_version = "2"` metadata.
 pub fn export_arrow_schema() -> Arc<Schema> {
     let mut meta = HashMap::new();
-    meta.insert("schema_version".to_owned(), "1".to_owned());
+    meta.insert("schema_version".to_owned(), "2".to_owned());
 
     Arc::new(Schema::new_with_metadata(
         vec![
@@ -81,6 +81,7 @@ pub fn export_arrow_schema() -> Arc<Schema> {
             Field::new("error_text", DataType::LargeUtf8, true),
             Field::new("tags_json", DataType::LargeUtf8, true),
             Field::new("is_truncated", DataType::Boolean, false),
+            Field::new("capture_state", DataType::LargeUtf8, false),
         ],
         meta,
     ))
@@ -116,6 +117,7 @@ struct ExportRow {
     error_text: Option<String>,
     tags_json: Option<String>,
     is_truncated: bool,
+    capture_state: String,
 }
 
 /// Streaming Apache Parquet exporter with byte-bounded `RecordBatch`es and `active_leases` protection.
@@ -232,7 +234,7 @@ impl ParquetExporter {
             let mut stmt = conn.prepare(
                 "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
                         req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash,
-                        is_truncated, tags_json
+                        is_truncated, tags_json, capture_state
                  FROM requests WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
             )?;
             let rows = stmt
@@ -256,6 +258,7 @@ impl ParquetExporter {
                         error_text: None,
                         tags_json: Some(r.get(13)?),
                         is_truncated: r.get::<_, i64>(12)? != 0,
+                        capture_state: r.get(14)?,
                     })
                 })?
                 .filter_map(Result::ok)
@@ -268,6 +271,12 @@ impl ParquetExporter {
             )?;
             let rows = stmt
                 .query_map(params![last_id, EXPORT_CURSOR_CHUNK as i64], |r| {
+                    let error_text: Option<String> = r.get(7)?;
+                    let capture_state = if error_text.is_some() {
+                        "failed".to_owned()
+                    } else {
+                        "complete".to_owned()
+                    };
                     Ok(ExportRow {
                         id: r.get(0)?,
                         ts_ms: r.get(2)?,
@@ -284,9 +293,10 @@ impl ParquetExporter {
                         req_blob_hash: None,
                         resp_blob_hash: r.get(6)?,
                         payload_json: Some(r.get(3)?),
-                        error_text: r.get(7)?,
+                        error_text,
                         tags_json: None,
                         is_truncated: false,
+                        capture_state,
                     })
                 })?
                 .filter_map(Result::ok)
@@ -327,6 +337,7 @@ struct BatchAccumulator {
     error_text: LargeStringBuilder,
     tags_json: LargeStringBuilder,
     is_truncated: BooleanBuilder,
+    capture_state: LargeStringBuilder,
 }
 
 impl BatchAccumulator {
@@ -353,6 +364,7 @@ impl BatchAccumulator {
             error_text: LargeStringBuilder::new(),
             tags_json: LargeStringBuilder::new(),
             is_truncated: BooleanBuilder::new(),
+            capture_state: LargeStringBuilder::new(),
         }
     }
 
@@ -380,6 +392,7 @@ impl BatchAccumulator {
         self.error_text.append_option(r.error_text.as_deref());
         self.tags_json.append_option(r.tags_json.as_deref());
         self.is_truncated.append_value(r.is_truncated);
+        self.capture_state.append_value(&r.capture_state);
     }
 
     fn finish(mut self) -> Result<RecordBatch, arrow::error::ArrowError> {
@@ -406,6 +419,7 @@ impl BatchAccumulator {
                 Arc::new(self.error_text.finish()),
                 Arc::new(self.tags_json.finish()),
                 Arc::new(self.is_truncated.finish()),
+                Arc::new(self.capture_state.finish()),
             ],
         )
     }

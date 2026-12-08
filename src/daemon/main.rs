@@ -11,7 +11,7 @@ use pushup::daemon::auth::{random_hex, AuthState};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
 use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
 use pushup::proxy::ca::PushupCa;
-use pushup::proxy::{start_proxy_server, ProxyConfig, PushupHttpHandler};
+use pushup::proxy::{start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHandler};
 use pushup::storage::StorageEngine;
 
 #[derive(Parser)]
@@ -130,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 ws_tx.clone(),
             );
 
+            let storage_for_shutdown = storage.clone();
             let state = AppState {
                 auth,
                 storage,
@@ -149,14 +150,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("  Root CA: {}", ca_crt.display());
             println!("  Web UI:  http://{ui_addr}/#bootstrap={bootstrap}");
 
-            let proxy_fut = start_proxy_server(proxy_addr, ca, handler);
-            let listener = tokio::net::TcpListener::bind(ui_addr).await?;
-            let ui_fut = axum::serve(listener, build_router(state));
+            let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+            let mut proxy_rx = shutdown_tx.subscribe();
+            let mut ui_rx = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                eprintln!("Shutting down pushup gracefully...");
+                let _ = shutdown_tx.send(true);
+            });
 
-            tokio::select! {
-                r = proxy_fut => { r?; }
-                r = ui_fut => { r?; }
-            }
+            let proxy_fut = start_proxy_server_with_shutdown(proxy_addr, ca, handler, async move {
+                let _ = proxy_rx.wait_for(|v| *v).await;
+            });
+            let listener = tokio::net::TcpListener::bind(ui_addr).await?;
+            let ui_fut = axum::serve(listener, build_router(state)).with_graceful_shutdown(
+                async move {
+                    let _ = ui_rx.wait_for(|v| *v).await;
+                },
+            );
+
+            let (proxy_res, ui_res) = tokio::join!(proxy_fut, ui_fut);
+            storage_for_shutdown.shutdown().await;
+            proxy_res?;
+            ui_res?;
         }
         Commands::Export {
             out,
@@ -194,4 +210,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
