@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>pushup — Web Security Proxy</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">pushup <span class="badge">v1.0.1</span></div>
+    <nav class="tabs" id="nav-tabs">
+      <button data-tab="proxy" class="active">Proxy</button>
+      <button data-tab="intercept">Intercept</button>
+      <button data-tab="history">History</button>
+      <button data-tab="replay">Replay</button>
+      <button data-tab="fuzzer">Fuzzer</button>
+      <button data-tab="match-replace">Match &amp; Replace</button>
+      <button data-tab="scope">Scope</button>
+    </nav>
+    <div class="metrics" id="metrics-bar">Connecting...</div>
+  </header>
+
+  <main>
+    <section id="tab-proxy" class="panel active">
+      <h2>Proxy Status</h2>
+      <p>Proxy listener active. Exported Root CA is located in your <code>pushup</code> data directory (<code>ca.crt</code>).</p>
+    </section>
+
+    <section id="tab-intercept" class="panel">
+      <h2>Intercept Queue</h2>
+      <div class="controls">
+        <label><input type="checkbox" id="chk-intercept-req"> Intercept Requests</label>
+        <label><input type="checkbox" id="chk-intercept-resp"> Intercept Responses</label>
+        <button id="btn-save-intercept">Apply</button>
+      </div>
+      <div id="intercept-list"></div>
+    </section>
+
+    <section id="tab-history" class="panel">
+      <h2>History</h2>
+      <div class="controls">
+        <input type="text" id="history-q" placeholder="FTS5 search (requests + blobs)...">
+        <input type="text" id="history-host" placeholder="Filter host">
+        <button id="btn-history-search">Search</button>
+      </div>
+      <div class="split">
+        <table id="history-table">
+          <thead><tr><th>ID</th><th>Method</th><th>Host</th><th>Path</th><th>Status</th><th>ms</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="detail">
+          <h3>Response Preview (Sandboxed)</h3>
+          <pre id="history-req-meta"></pre>
+          <iframe id="history-preview-frame" sandbox=""></iframe>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-replay" class="panel">
+      <h2>Replay</h2>
+      <div class="controls">
+        <input type="text" id="replay-url" placeholder="https://example.com">
+        <button id="btn-replay-send">Send</button>
+      </div>
+      <textarea id="replay-raw" rows="10" placeholder="GET / HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
+      <pre id="replay-output"></pre>
+    </section>
+
+    <section id="tab-fuzzer" class="panel">
+      <h2>Fuzzer</h2>
+      <div class="controls">
+        <input type="text" id="fuzz-name" placeholder="Run name">
+        <input type="text" id="fuzz-url" placeholder="http://127.0.0.1:8000">
+        <select id="fuzz-mode">
+          <option value="sniper">Sniper</option>
+          <option value="pitchfork">Pitchfork</option>
+          <option value="cluster_bomb">Cluster-Bomb</option>
+        </select>
+        <button id="btn-fuzz-start">Start Fuzz</button>
+      </div>
+      <textarea id="fuzz-template" rows="6" placeholder="GET /item?id=§1§ HTTP/1.1&#10;Host: 127.0.0.1&#10;&#10;"></textarea>
+      <textarea id="fuzz-wordlist" rows="4" placeholder="One payload per line"></textarea>
+      <pre id="fuzz-status"></pre>
+    </section>
+
+    <section id="tab-match-replace" class="panel">
+      <h2>Match &amp; Replace</h2>
+      <p>Configure JSON array of rules:</p>
+      <textarea id="mr-json" rows="10">[]</textarea>
+      <button id="btn-mr-save">Save Rules</button>
+    </section>
+
+    <section id="tab-scope" class="panel">
+      <h2>Scope</h2>
+      <p>Configure JSON array of scope rules (empty = capture all):</p>
+      <textarea id="scope-json" rows="10">[]</textarea>
+      <button id="btn-scope-save">Save Scope</button>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

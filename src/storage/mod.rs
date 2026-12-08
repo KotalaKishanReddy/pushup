@@ -1,0 +1,277 @@
+pub mod cas;
+pub mod gc;
+pub mod ingest;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+use self::cas::CasStore;
+use self::ingest::{spawn_ingest_actor, IngestHandle};
+
+const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
+
+/// Applies per-connection SQLite PRAGMAs required on every writer and reader connection.
+pub fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16384;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA wal_autocheckpoint = 1000;",
+    )
+}
+
+/// Captured passive HTTP/HTTPS/HTTP2 request+response record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRecord {
+    pub ts_ms: i64,
+    pub protocol: String,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub status: Option<i32>,
+    pub latency_ms: i64,
+    pub req_headers_json: String,
+    pub resp_headers_json: Option<String>,
+    pub req_blob_hash: Option<String>,
+    pub resp_blob_hash: Option<String>,
+    pub is_truncated: bool,
+}
+
+/// Paginated history summary returned by `GET /api/history`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSummary {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub protocol: String,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub status: Option<i32>,
+    pub latency_ms: i64,
+    pub is_truncated: bool,
+    pub tags_json: String,
+}
+
+/// Fuzzer run status enum persisted in `fuzz_runs.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuzzRunStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Single fuzzing attempt record persisted in `fuzz_attempts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzAttemptRecord {
+    pub run_id: i64,
+    pub ts_ms: i64,
+    pub payload_json: String,
+    pub status: Option<i32>,
+    pub resp_len: usize,
+    pub latency_ms: i64,
+    pub resp_blob_hash: Option<String>,
+    pub error_text: Option<String>,
+}
+
+/// Scope matching rule persisted in `scope_rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeRule {
+    pub id: i64,
+    pub pattern: String,
+    pub is_regex: bool,
+    pub include: bool,
+    pub enabled: bool,
+}
+
+/// Target field for `Match & Replace` rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchReplaceTarget {
+    ReqHeader,
+    ReqBody,
+    RespHeader,
+    RespBody,
+}
+
+/// Rewrite rule persisted in `match_replace_rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchReplaceRule {
+    pub id: i64,
+    pub priority: i32,
+    pub target: MatchReplaceTarget,
+    pub pattern: String,
+    pub replacement: String,
+    pub is_regex: bool,
+    pub enabled: bool,
+}
+
+/// Unified storage engine managing SQLite WAL, 2-reader pool, single-writer actor, and CAS.
+pub struct StorageEngine {
+    db_path: PathBuf,
+    cas: CasStore,
+    ingest: IngestHandle,
+    readers: Vec<Arc<Mutex<Connection>>>,
+    _writer_thread: Option<JoinHandle<()>>,
+}
+
+impl StorageEngine {
+    /// Opens or initializes `<data_dir>/pushup.db` and `<data_dir>/cas/`, running migrations.
+    pub fn open(data_dir: &Path) -> rusqlite::Result<Self> {
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let db_path = data_dir.join("pushup.db");
+        let cas = CasStore::open(data_dir).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+        let init_conn = Connection::open(&db_path)?;
+        init_conn.execute_batch(MIGRATION_001)?;
+        configure_connection(&init_conn)?;
+        drop(init_conn);
+
+        let (ingest, writer_thread) = spawn_ingest_actor(db_path.clone(), cas.clone())?;
+
+        let mut readers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let r = Connection::open(&db_path)?;
+            configure_connection(&r)?;
+            readers.push(Arc::new(Mutex::new(r)));
+        }
+
+        Ok(Self {
+            db_path,
+            cas,
+            ingest,
+            readers,
+            _writer_thread: Some(writer_thread),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    pub fn ingest(&self) -> &IngestHandle {
+        &self.ingest
+    }
+
+    /// Executes a read closure against one of the pooled SQLite reader connections.
+    pub fn with_reader<F, T>(&self, idx: usize, f: F) -> rusqlite::Result<T>
+    where
+        F: FnOnce(&Connection) -> rusqlite::Result<T>,
+    {
+        let conn = self.readers[idx % self.readers.len()]
+            .lock()
+            .expect("reader mutex poisoned");
+        f(&conn)
+    }
+
+    /// Runs an immediate garbage collection pass using a dedicated connection.
+    pub fn run_gc(&self, now_ms: i64) -> rusqlite::Result<gc::GcStats> {
+        let conn = Connection::open(&self.db_path)?;
+        configure_connection(&conn)?;
+        gc::run_gc(&conn, &self.cas, now_ms)
+    }
+
+    /// Inserts or refreshes a coarse export lease in `active_leases`.
+    pub fn upsert_export_lease(&self, lease_id: &str, expires_at_ms: i64) -> rusqlite::Result<()> {
+        let conn = Connection::open(&self.db_path)?;
+        configure_connection(&conn)?;
+        conn.execute(
+            "INSERT INTO active_leases (lease_id, kind, expires_at_ms) VALUES (?1, 'export', ?2)
+             ON CONFLICT(lease_id) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
+            params![lease_id, expires_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Removes an export lease from `active_leases`.
+    pub fn remove_export_lease(&self, lease_id: &str) -> rusqlite::Result<()> {
+        let conn = Connection::open(&self.db_path)?;
+        configure_connection(&conn)?;
+        conn.execute("DELETE FROM active_leases WHERE lease_id = ?1", params![lease_id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn storage_ingest_and_gc_respects_grace_and_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::open(dir.path()).unwrap();
+
+        let (req_hash, _) = engine.cas().store_bytes(b"req_body").unwrap();
+        let (resp_hash, _) = engine
+            .cas()
+            .store_bytes(br#"{"secret":"token_abc"}"#)
+            .unwrap();
+
+        let now = gc::current_time_ms();
+        let ok = engine.ingest().try_send_capture(
+            CaptureRecord {
+                ts_ms: now,
+                protocol: "HTTP/2".to_owned(),
+                host: "example.com".to_owned(),
+                method: "GET".to_owned(),
+                path: "/api/test".to_owned(),
+                status: Some(200),
+                latency_ms: 12,
+                req_headers_json: "{}".to_owned(),
+                resp_headers_json: Some("{}".to_owned()),
+                req_blob_hash: Some(req_hash.clone()),
+                resp_blob_hash: Some(resp_hash.clone()),
+                is_truncated: false,
+            },
+            None,
+            None,
+            Some("application/json".to_owned()),
+            None,
+            256,
+        );
+        assert!(ok);
+        engine.ingest().flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        engine.ingest().flush().await;
+
+        let count: i64 = engine
+            .with_reader(0, |c| {
+                c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Orphaned blob within grace window is preserved; past grace window is swept unless lease active.
+        let (orphan_hash, _) = engine.cas().store_bytes(b"orphan").unwrap();
+        let conn = Connection::open(engine.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO blobs (hash, size_bytes, created_at_ms) VALUES (?1, 6, ?2)",
+            params![orphan_hash, now - 120_000],
+        )
+        .unwrap();
+
+        engine.upsert_export_lease("exp-1", now + 60_000).unwrap();
+        let gc_paused = engine.run_gc(now).unwrap();
+        assert!(gc_paused.skipped_due_to_export_lease);
+        assert_eq!(gc_paused.blobs_removed, 0);
+
+        engine.remove_export_lease("exp-1").unwrap();
+        let gc_ran = engine.run_gc(now).unwrap();
+        assert!(!gc_ran.skipped_due_to_export_lease);
+        assert_eq!(gc_ran.blobs_removed, 1);
+        assert_eq!(gc_ran.cas_files_removed, 1);
+    }
+}

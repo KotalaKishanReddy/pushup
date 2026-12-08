@@ -1,0 +1,52 @@
+[package]
+name = "pushup"
+version = "1.0.1"
+edition = "2021"
+license = "MIT"
+description = "Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer"
+
+[lib]
+name = "pushup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pushup"
+path = "src/daemon/main.rs"
+
+[[bench]]
+name = "scale_bench"
+harness = false
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+hudsucker = { version = "0.25", features = ["http2"] }
+async-trait = "0.1"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+moka = { version = "0.12", features = ["future"] }
+rusqlite = { version = "0.36", features = ["bundled"] }
+blake3 = "1"
+zstd = "0.13"
+flate2 = "1"
+brotli = "7"
+arrow = "54"
+parquet = { version = "54", features = ["zstd", "snap"] }
+axum = { version = "0.8", features = ["ws"] }
+rust-embed = "8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hyper-rustls = { version = "0.27", features = ["webpki-roots", "http1", "http2"] }
+rustls = "0.23"
+tempfile = "3"
+regex = "1"
+getrandom = "0.3"
+dirs = "6"
+
+[dev-dependencies]
+criterion = "0.5"
+tower = { version = "0.5", features = ["util"] }

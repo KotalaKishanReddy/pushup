@@ -1,0 +1,9 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+cas/
+auth.token
+ca.key
+ca.crt
+*.parquet

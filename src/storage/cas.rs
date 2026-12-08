@@ -1,0 +1,223 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use brotli::Decompressor as BrotliDecoder;
+use flate2::read::GzDecoder;
+
+/// Maximum decompressed UTF-8 text indexed per blob in `blobs_fts` (256 KiB).
+pub const MAX_INDEX_TEXT_BYTES: usize = 256 * 1024;
+/// Zstd compression level used for CAS blobs.
+pub const ZSTD_LEVEL: i32 = 3;
+
+/// Content-addressed Zstd blob store with 2-level hex directory sharding (`cas/ab/cd/<hash>.zst`).
+#[derive(Debug, Clone)]
+pub struct CasStore {
+    root: PathBuf,
+    tmp_dir: PathBuf,
+}
+
+impl CasStore {
+    /// Initializes the CAS directory tree (`cas/` and `cas/tmp/`).
+    pub fn open(data_dir: &Path) -> io::Result<Self> {
+        let root = data_dir.join("cas");
+        let tmp_dir = root.join("tmp");
+        fs::create_dir_all(&tmp_dir)?;
+        Ok(Self { root, tmp_dir })
+    }
+
+    /// Returns the path to `cas/tmp/` for streaming spill files.
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp_dir
+    }
+
+    /// Computes the 2-level sharded path `cas/ab/cd/<hash>.zst`.
+    pub fn blob_path(&self, hash_hex: &str) -> io::Result<PathBuf> {
+        if hash_hex.len() < 4 || !hash_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid BLAKE3 hex digest",
+            ));
+        }
+        Ok(self
+            .root
+            .join(&hash_hex[0..2])
+            .join(&hash_hex[2..4])
+            .join(format!("{hash_hex}.zst")))
+    }
+
+    /// Hashes, compresses, and atomically stores `raw` bytes if not already present.
+    /// Returns `(blake3_hex, uncompressed_len)`.
+    pub fn store_bytes(&self, raw: &[u8]) -> io::Result<(String, usize)> {
+        let hash_hex = blake3::hash(raw).to_hex().to_string();
+        let dest = self.blob_path(&hash_hex)?;
+        if dest.exists() {
+            return Ok((hash_hex, raw.len()));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.tmp_dir)?;
+        let compressed = zstd::stream::encode_all(raw, ZSTD_LEVEL)?;
+        tmp.write_all(&compressed)?;
+        tmp.flush()?;
+        match tmp.persist(&dest) {
+            Ok(_) => Ok((hash_hex, raw.len())),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((hash_hex, raw.len())),
+            Err(e) => Err(e.error),
+        }
+    }
+
+    /// Atomically promotes a pre-compressed Zstd temporary file into the sharded CAS directory.
+    pub fn promote_temp_zst(&self, tmp_path: &Path, hash_hex: &str) -> io::Result<()> {
+        let dest = self.blob_path(hash_hex)?;
+        if dest.exists() {
+            let _ = fs::remove_file(tmp_path);
+            return Ok(());
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::rename(tmp_path, &dest) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(tmp_path);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads and decompresses a stored blob by its BLAKE3 hex digest.
+    pub fn read_bytes(&self, hash_hex: &str) -> io::Result<Vec<u8>> {
+        let path = self.blob_path(hash_hex)?;
+        let file = File::open(path)?;
+        zstd::stream::decode_all(file)
+    }
+
+    /// Deletes a stored blob file if it exists.
+    pub fn delete_blob(&self, hash_hex: &str) -> io::Result<bool> {
+        let path = self.blob_path(hash_hex)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Checks whether a `Content-Type` header value is in the text-indexable MIME allowlist.
+pub fn is_indexable_mime(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/xml"
+        || mime == "application/javascript"
+        || mime == "application/x-www-form-urlencoded"
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+/// Decompresses `gzip`/`br`/`zstd` payloads up to `MAX_INDEX_TEXT_BYTES` and truncates
+/// cleanly at a UTF-8 character boundary. Returns `None` for non-text MIME types or decode failures.
+pub fn extract_indexable_text(
+    raw: &[u8],
+    content_encoding: Option<&str>,
+    content_type: Option<&str>,
+) -> Option<String> {
+    if raw.is_empty() || !is_indexable_mime(content_type) {
+        return None;
+    }
+
+    let enc = content_encoding
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut decoded = Vec::with_capacity(raw.len().min(MAX_INDEX_TEXT_BYTES));
+    let limit = MAX_INDEX_TEXT_BYTES as u64;
+
+    let read_res = match enc.as_str() {
+        "" | "identity" => {
+            let take_len = raw.len().min(MAX_INDEX_TEXT_BYTES);
+            decoded.extend_from_slice(&raw[..take_len]);
+            Ok(take_len)
+        }
+        "gzip" | "x-gzip" => GzDecoder::new(raw).take(limit).read_to_end(&mut decoded),
+        "br" => BrotliDecoder::new(raw, 4096).take(limit).read_to_end(&mut decoded),
+        "zstd" => match zstd::stream::Decoder::new(raw) {
+            Ok(dec) => dec.take(limit).read_to_end(&mut decoded),
+            Err(e) => Err(e),
+        },
+        _ => return None,
+    };
+
+    if read_res.is_err() && decoded.is_empty() {
+        return None;
+    }
+
+    Some(truncate_utf8_lossy(&decoded, MAX_INDEX_TEXT_BYTES))
+}
+
+fn truncate_utf8_lossy(bytes: &[u8], max_bytes: usize) -> String {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_owned(),
+        Err(e) => {
+            let valid_up_to = e.valid_up_to();
+            if valid_up_to > 0 && slice.len() - valid_up_to < 4 {
+                // Likely split a multi-byte UTF-8 sequence at the buffer boundary.
+                std::str::from_utf8(&slice[..valid_up_to])
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                String::from_utf8_lossy(slice).into_owned()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn cas_dedup_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).unwrap();
+        let payload = br#"{"hello":"world","status":"ok"}"#;
+
+        let (h1, len1) = cas.store_bytes(payload).unwrap();
+        let (h2, len2) = cas.store_bytes(payload).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(len1, payload.len());
+        assert_eq!(len2, payload.len());
+
+        let restored = cas.read_bytes(&h1).unwrap();
+        assert_eq!(restored, payload);
+        assert!(cas.blob_path(&h1).unwrap().exists());
+    }
+
+    #[test]
+    fn extract_text_handles_gzip_and_utf8_boundary() {
+        let mut text = "a".repeat(MAX_INDEX_TEXT_BYTES - 2);
+        text.push('é'); // 2 bytes -> fits exactly at 256 KB
+        text.push('😀'); // 4 bytes -> crosses 256 KB boundary
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(text.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let extracted =
+            extract_indexable_text(&compressed, Some("gzip"), Some("application/json; charset=utf-8"))
+                .unwrap();
+        assert!(extracted.len() <= MAX_INDEX_TEXT_BYTES);
+        assert!(extracted.ends_with('é'));
+
+        assert!(extract_indexable_text(b"\x89PNG\r\n", None, Some("image/png")).is_none());
+    }
+}

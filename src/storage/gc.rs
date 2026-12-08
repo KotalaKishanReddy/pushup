@@ -1,0 +1,115 @@
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection};
+
+use super::cas::CasStore;
+
+/// Minimum age before unreferenced blobs or temporary spill files are eligible for deletion (60 s).
+pub const GC_GRACE_WINDOW_MS: i64 = 60_000;
+/// Maximum blob rows deleted per GC pass.
+pub const GC_BATCH_LIMIT: usize = 500;
+
+/// Summary of a single garbage collection pass.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub tmp_files_removed: usize,
+    pub blobs_removed: usize,
+    pub cas_files_removed: usize,
+    pub skipped_due_to_export_lease: bool,
+}
+
+/// Runs one incremental mark-and-sweep GC pass:
+/// 1. Always sweeps `cas/tmp/*` files older than `60 s`.
+/// 2. Checks `active_leases` (`expires_at_ms > now_ms`); if an export lease is active, skips `blobs`/CAS sweep.
+/// 3. Otherwise deletes up to `LIMIT 500` unreferenced `blobs` rows older than `60 s` (triggering `blobs_fts` cleanup)
+///    and removes their `cas/ab/cd/<hash>.zst` files, then runs `PRAGMA wal_checkpoint(PASSIVE)`.
+pub fn run_gc(conn: &Connection, cas: &CasStore, now_ms: i64) -> rusqlite::Result<GcStats> {
+    let mut stats = GcStats {
+        tmp_files_removed: sweep_tmp_dir(cas, Duration::from_millis(GC_GRACE_WINDOW_MS as u64)),
+        ..Default::default()
+    };
+
+    let has_active_lease: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM active_leases WHERE expires_at_ms > ?1 LIMIT 1)",
+            params![now_ms],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+
+    if has_active_lease {
+        stats.skipped_due_to_export_lease = true;
+        return Ok(stats);
+    }
+
+    let cutoff_ms = now_ms - GC_GRACE_WINDOW_MS;
+    let mut stmt = conn.prepare(
+        "SELECT hash FROM blobs
+         WHERE created_at_ms < ?1
+           AND hash NOT IN (
+               SELECT req_blob_hash FROM requests WHERE req_blob_hash IS NOT NULL
+               UNION
+               SELECT resp_blob_hash FROM requests WHERE resp_blob_hash IS NOT NULL
+               UNION
+               SELECT resp_blob_hash FROM fuzz_attempts WHERE resp_blob_hash IS NOT NULL
+           )
+         LIMIT ?2",
+    )?;
+
+    let hashes: Vec<String> = stmt
+        .query_map(params![cutoff_ms, GC_BATCH_LIMIT as i64], |row| row.get(0))?
+        .filter_map(Result::ok)
+        .collect();
+
+    if !hashes.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        for hash in &hashes {
+            let deleted = tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash])?;
+            stats.blobs_removed += deleted;
+        }
+        tx.commit()?;
+
+        for hash in &hashes {
+            if let Ok(true) = cas.delete_blob(hash) {
+                stats.cas_files_removed += 1;
+            }
+        }
+    }
+
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(stats)
+}
+
+fn sweep_tmp_dir(cas: &CasStore, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(cas.tmp_dir()) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() >= max_age
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Returns current UNIX epoch milliseconds.
+pub fn current_time_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

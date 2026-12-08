@@ -1,0 +1,601 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use rusqlite::params;
+use rust_embed::Embed;
+use serde::Deserialize;
+use tokio::sync::{broadcast, Mutex};
+
+use crate::fuzzer::{AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient};
+use crate::proxy::handler::{InterceptDecision, InterceptState};
+use crate::proxy::PushupHttpHandler;
+use crate::storage::{
+    CaptureSummary, FuzzAttemptRecord, MatchReplaceRule, ScopeRule, StorageEngine,
+};
+
+use super::auth::{b64_decode, b64_encode, AuthState, SESSION_COOKIE_NAME};
+
+#[derive(Embed)]
+#[folder = "ui/"]
+struct UiAssets;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub auth: AuthState,
+    pub storage: Arc<StorageEngine>,
+    pub proxy_handler: PushupHttpHandler,
+    pub replay_client: ReplayClient,
+    pub fuzz_cancels: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    pub ws_tx: broadcast::Sender<String>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/auth/session", post(post_auth_session))
+        .route("/api/auth/ws-ticket", post(post_ws_ticket))
+        .route("/api/history", get(get_history))
+        .route("/api/history/{id}", get(get_history_detail))
+        .route("/api/replay", post(post_replay))
+        .route("/api/fuzzer/runs", post(post_fuzzer_run))
+        .route("/api/fuzzer/runs/{id}", get(get_fuzzer_run))
+        .route("/api/fuzzer/runs/{id}/cancel", post(post_fuzzer_cancel))
+        .route("/api/scope", get(get_scope).put(put_scope))
+        .route("/api/match-replace", get(get_match_replace).put(put_match_replace))
+        .route("/api/intercept", get(get_intercept))
+        .route("/api/intercept/config", put(put_intercept_config))
+        .route("/api/intercept/{id}/forward", post(post_intercept_forward))
+        .route("/api/intercept/{id}/drop", post(post_intercept_drop))
+        .route("/api/metrics", get(get_metrics))
+        .route("/api/ws", get(get_ws))
+        .fallback(serve_static)
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct BootstrapReq {
+    code: String,
+}
+
+async fn post_auth_session(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BootstrapReq>,
+) -> Response {
+    if !st.auth.validate_host_and_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some((session_id, csrf_token)) = st.auth.exchange_bootstrap(&body.code).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let cookie = format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "csrf_token": csrf_token })),
+    )
+        .into_response()
+}
+
+async fn post_ws_ticket(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    match st.auth.issue_ws_ticket().await {
+        Some(ticket) => (StatusCode::OK, Json(serde_json::json!({ "ticket": ticket }))).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    limit: Option<i64>,
+    cursor: Option<i64>,
+    host: Option<String>,
+    status: Option<i32>,
+    q: Option<String>,
+}
+
+async fn get_history(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let cursor = q.cursor.unwrap_or(0);
+    let host_filter = q.host.unwrap_or_default();
+    let search_q = q.q.unwrap_or_default();
+
+    let res = st.storage.with_reader(0, |conn| {
+        let mut items = Vec::new();
+        let sql = if search_q.trim().is_empty() {
+            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, tags_json
+             FROM requests
+             WHERE id > ?1
+               AND (?2 = '' OR host LIKE '%' || ?2 || '%')
+               AND (?3 IS NULL OR status = ?3)
+             ORDER BY id ASC LIMIT ?4"
+        } else {
+            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json
+             FROM requests r
+             WHERE r.id > ?1
+               AND (?2 = '' OR r.host LIKE '%' || ?2 || '%')
+               AND (?3 IS NULL OR r.status = ?3)
+               AND (
+                   r.id IN (SELECT rowid FROM requests_fts WHERE requests_fts MATCH ?5)
+                   OR r.resp_blob_hash IN (SELECT blob_hash FROM blobs_fts WHERE blobs_fts MATCH ?5)
+               )
+             ORDER BY r.id ASC LIMIT ?4"
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let mapper = |r: &rusqlite::Row| -> rusqlite::Result<CaptureSummary> {
+            Ok(CaptureSummary {
+                id: r.get(0)?,
+                ts_ms: r.get(1)?,
+                protocol: r.get(2)?,
+                host: r.get(3)?,
+                method: r.get(4)?,
+                path: r.get(5)?,
+                status: r.get(6)?,
+                latency_ms: r.get(7)?,
+                is_truncated: r.get::<_, i64>(8)? != 0,
+                tags_json: r.get(9)?,
+            })
+        };
+
+        let rows = if search_q.trim().is_empty() {
+            stmt.query_map(params![cursor, host_filter, q.status, limit], mapper)?
+        } else {
+            stmt.query_map(params![cursor, host_filter, q.status, limit, search_q], mapper)?
+        };
+        for row in rows.flatten() {
+            items.push(row);
+        }
+        Ok(items)
+    });
+
+    match res {
+        Ok(items) => {
+            let next_cursor = items.last().map(|i| i.id);
+            Json(serde_json::json!({ "items": items, "next_cursor": next_cursor })).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_history_detail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let row = st.storage.with_reader(0, |conn| {
+        conn.query_row(
+            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
+                    req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, tags_json
+             FROM requests WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    serde_json::json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "ts_ms": r.get::<_, i64>(1)?,
+                        "protocol": r.get::<_, String>(2)?,
+                        "host": r.get::<_, String>(3)?,
+                        "method": r.get::<_, String>(4)?,
+                        "path": r.get::<_, String>(5)?,
+                        "status": r.get::<_, Option<i32>>(6)?,
+                        "latency_ms": r.get::<_, i64>(7)?,
+                        "req_headers_json": r.get::<_, String>(8)?,
+                        "resp_headers_json": r.get::<_, Option<String>>(9)?,
+                        "is_truncated": r.get::<_, i64>(12)? != 0,
+                        "tags_json": r.get::<_, String>(13)?,
+                    }),
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                ))
+            },
+        )
+    });
+
+    let Ok((record, req_hash, resp_hash)) = row else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let req_body_b64 = req_hash
+        .and_then(|h| st.storage.cas().read_bytes(&h).ok())
+        .map(|b| b64_encode(&b));
+    let resp_body_b64 = resp_hash
+        .and_then(|h| st.storage.cas().read_bytes(&h).ok())
+        .map(|b| b64_encode(&b));
+
+    Json(serde_json::json!({
+        "record": record,
+        "req_body_b64": req_body_b64,
+        "resp_body_b64": resp_body_b64,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ReplayReq {
+    raw_request_b64: String,
+    target_url: String,
+}
+
+async fn post_replay(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ReplayReq>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    let Ok(raw) = b64_decode(&body.raw_request_b64) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match st.replay_client.send_raw(&body.target_url, &raw).await {
+        Ok(resp) => Json(serde_json::json!({
+            "status": resp.status,
+            "latency_ms": resp.latency_ms,
+            "headers": resp.headers,
+            "body_b64": b64_encode(&resp.body),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FuzzerRunReq {
+    name: String,
+    template_req_id: Option<i64>,
+    raw_request_b64: String,
+    target_url: String,
+    mode: AttackMode,
+    wordlists: Vec<Vec<String>>,
+    concurrency: usize,
+}
+
+async fn post_fuzzer_run(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FuzzerRunReq>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    let Ok(raw) = b64_decode(&body.raw_request_b64) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let template = String::from_utf8_lossy(&raw).into_owned();
+    let engine = FuzzerEngine::new(st.storage.clone());
+    let Ok(run_id) = engine.create_run(&body.name, &body.target_url, body.template_req_id) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.fuzz_cancels.lock().await.insert(run_id, cancel.clone());
+    let target_url = body.target_url;
+    let mode = body.mode;
+    let wordlists = body.wordlists;
+    let concurrency = body.concurrency;
+    let cancels = st.fuzz_cancels.clone();
+
+    tokio::spawn(async move {
+        engine
+            .execute_run(FuzzJobSpec {
+                run_id,
+                target_url,
+                template,
+                mode,
+                wordlists,
+                concurrency,
+                cancel,
+            })
+            .await;
+        cancels.lock().await.remove(&run_id);
+    });
+
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "run_id": run_id }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct RunQuery {
+    limit: Option<i64>,
+    cursor: Option<i64>,
+}
+
+async fn get_fuzzer_run(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<RunQuery>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let cursor = q.cursor.unwrap_or(0);
+
+    let res = st.storage.with_reader(1, |conn| {
+        let run = conn.query_row(
+            "SELECT id, name, target_url, template_req_id, created_at_ms, status FROM fuzz_runs WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "target_url": r.get::<_, String>(2)?,
+                    "template_req_id": r.get::<_, Option<i64>>(3)?,
+                    "created_at_ms": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                }))
+            },
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, ts_ms, payload_json, status, resp_len, latency_ms, resp_blob_hash, error_text
+             FROM fuzz_attempts WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+        )?;
+        let mut attempts = Vec::new();
+        let mut last_attempt_id = None;
+        let rows = stmt.query_map(params![id, cursor, limit], |r| {
+            let aid: i64 = r.get(0)?;
+            Ok((
+                aid,
+                FuzzAttemptRecord {
+                    run_id: r.get(1)?,
+                    ts_ms: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    status: r.get(4)?,
+                    resp_len: r.get::<_, i64>(5)? as usize,
+                    latency_ms: r.get(6)?,
+                    resp_blob_hash: r.get(7)?,
+                    error_text: r.get(8)?,
+                },
+            ))
+        })?;
+        for row in rows.flatten() {
+            last_attempt_id = Some(row.0);
+            attempts.push(row.1);
+        }
+        Ok((run, attempts, last_attempt_id))
+    });
+
+    match res {
+        Ok((run, attempts, next_cursor)) => {
+            Json(serde_json::json!({ "run": run, "attempts": attempts, "next_cursor": next_cursor }))
+                .into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn post_fuzzer_cancel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    if let Some(flag) = st.fuzz_cancels.lock().await.get(&id) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_scope(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let rules = st.proxy_handler.scope_rules.read().await.clone();
+    Json(rules).into_response()
+}
+
+async fn put_scope(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(rules): Json<Vec<ScopeRule>>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
+        return code.into_response();
+    }
+    *st.proxy_handler.scope_rules.write().await = rules;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_match_replace(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let rules = st.proxy_handler.match_replace_rules.read().await.clone();
+    Json(rules).into_response()
+}
+
+async fn put_match_replace(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(rules): Json<Vec<MatchReplaceRule>>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
+        return code.into_response();
+    }
+    *st.proxy_handler.match_replace_rules.write().await = rules;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_intercept(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    let intercept: &InterceptState = &st.proxy_handler.intercept;
+    let req_on = *intercept.intercept_requests.read().await;
+    let resp_on = *intercept.intercept_responses.read().await;
+    let pending: Vec<serde_json::Value> = intercept
+        .list_pending()
+        .await
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "kind": p.kind,
+                "method": p.method,
+                "url": p.url,
+                "raw_b64": p.raw_b64,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "intercept_requests": req_on,
+        "intercept_responses": resp_on,
+        "pending": pending,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct InterceptConfigReq {
+    intercept_requests: bool,
+    intercept_responses: bool,
+}
+
+async fn put_intercept_config(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(cfg): Json<InterceptConfigReq>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
+        return code.into_response();
+    }
+    *st.proxy_handler.intercept.intercept_requests.write().await = cfg.intercept_requests;
+    *st.proxy_handler.intercept.intercept_responses.write().await = cfg.intercept_responses;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct InterceptForwardReq {
+    modified_raw_b64: Option<String>,
+}
+
+async fn post_intercept_forward(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<InterceptForwardReq>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    let modified_raw = body.modified_raw_b64.and_then(|s| b64_decode(&s).ok());
+    if st
+        .proxy_handler
+        .intercept
+        .resolve(&id, InterceptDecision::Forward { modified_raw })
+        .await
+    {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn post_intercept_drop(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
+        return code.into_response();
+    }
+    if st
+        .proxy_handler
+        .intercept
+        .resolve(&id, InterceptDecision::Drop)
+        .await
+    {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = st.auth.authorize(&Method::GET, &headers).await {
+        return code.into_response();
+    }
+    Json(serde_json::json!({
+        "tee_drops": st.proxy_handler.tee_metrics.tee_drops.load(Ordering::Relaxed),
+        "tee_truncations": st.proxy_handler.tee_metrics.tee_truncations.load(Ordering::Relaxed),
+        "ingest_drops": st.storage.ingest().metrics().ingest_drops.load(Ordering::Relaxed),
+        "fts_shed_count": st.storage.ingest().metrics().fts_shed_count.load(Ordering::Relaxed),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    ticket: String,
+}
+
+async fn get_ws(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !st.auth.validate_host_and_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !st.auth.consume_ws_ticket(&q.ticket).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut rx = st.ws_tx.subscribe();
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        while let Ok(msg) = rx.recv().await {
+            if socket.send(Message::Text(msg.into())).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+async fn serve_static(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let key = if path.is_empty() { "index.html" } else { path };
+    let Some(file) = UiAssets::get(key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = if key.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if key.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if key.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'self'",
+            ),
+        ],
+        file.data.into_owned(),
+    )
+        .into_response()
+}
