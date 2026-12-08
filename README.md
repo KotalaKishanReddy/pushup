@@ -1,14 +1,20 @@
 # `pushup`
 
+[![Build & Publish Package](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml/badge.svg)](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/KotalaKishanReddy/pushup?color=1E6FE8&label=release)](https://github.com/KotalaKishanReddy/pushup/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3EA4D8.svg)](https://github.com/KotalaKishanReddy/pushup/blob/master/LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-0F5E7A.svg)](https://www.rust-lang.org/)
-[![GitHub Stars](https://img.shields.io/github/stars/KotalaKishanReddy/pushup?style=social)](https://github.com/KotalaKishanReddy/pushup/stargazers)
-[![GitHub Issues](https://img.shields.io/github/issues/KotalaKishanReddy/pushup?color=0B2E5B)](https://github.com/KotalaKishanReddy/pushup/issues)
 
 Offline-first, low-memory Rust web/API security proxy, replayer, and unthrottled fuzzer with SQLite WAL + FTS5 metadata, `BLAKE3`/Zstd content-addressed storage, and streaming Apache Parquet export.
 
 ## Install
+
+### From GitHub Container Registry (Package)
+
+```bash
+docker pull ghcr.io/kotalakishanreddy/pushup:latest
+docker run --rm -p 8080:8080 -p 8081:8081 ghcr.io/kotalakishanreddy/pushup:latest
+```
 
 ### From GitHub Release Binary
 Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):
