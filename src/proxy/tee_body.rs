@@ -264,6 +264,9 @@ where
                 if let Some(data) = frame.data_ref() {
                     self.ingest_chunk(data);
                 }
+                if self.inner.is_end_stream() {
+                    self.finish();
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
