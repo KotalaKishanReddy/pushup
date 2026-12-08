@@ -16,6 +16,17 @@ use self::ingest::{spawn_ingest_actor, IngestHandle};
 const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_v1_0_2.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_v1_0_3.sql");
+const MIGRATION_004: &str = include_str!("migrations/004_v1_1_0.sql");
+
+/// Persistence durability mode for passive traffic captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    #[default]
+    Balanced,
+    Durable,
+    BestEffort,
+}
 
 /// Lifecycle completeness state of a captured HTTP exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -76,6 +87,8 @@ pub struct CaptureRecord {
     pub resp_size_bytes: usize,
     pub is_truncated: bool,
     pub capture_state: CaptureState,
+    #[serde(default)]
+    pub error_text: Option<String>,
 }
 
 /// Paginated history summary returned by `GET /api/history`.
@@ -91,6 +104,8 @@ pub struct CaptureSummary {
     pub latency_ms: i64,
     pub is_truncated: bool,
     pub capture_state: CaptureState,
+    #[serde(default)]
+    pub error_text: Option<String>,
     pub tags_json: String,
 }
 
@@ -170,6 +185,15 @@ impl StorageEngine {
         data_dir: &Path,
         ws_tx: Option<broadcast::Sender<String>>,
     ) -> rusqlite::Result<Self> {
+        Self::open_with_mode(data_dir, ws_tx, CaptureMode::Balanced)
+    }
+
+    /// Opens `StorageEngine` with explicit `CaptureMode` durability settings.
+    pub fn open_with_mode(
+        data_dir: &Path,
+        ws_tx: Option<broadcast::Sender<String>>,
+        capture_mode: CaptureMode,
+    ) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
@@ -201,7 +225,18 @@ impl StorageEngine {
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_003}\nCOMMIT;"))?;
             init_conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA foreign_key_check;")?;
         }
+        if version < 4 {
+            init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_004}\nCOMMIT;"))?;
+        }
+        // Recover any interrupted fuzzer runs left over from a prior crash.
+        let _ = init_conn.execute(
+            "UPDATE fuzz_runs SET status = 'failed' WHERE status IN ('running', 'paused')",
+            [],
+        );
         configure_connection(&init_conn)?;
+        if capture_mode == CaptureMode::Durable {
+            init_conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        }
         drop(init_conn);
 
         let (ingest, writer_thread) = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx)?;
@@ -383,6 +418,7 @@ mod tests {
                 resp_size_bytes: 22,
                 is_truncated: false,
                 capture_state: CaptureState::Complete,
+                error_text: None,
             },
             None,
             None,

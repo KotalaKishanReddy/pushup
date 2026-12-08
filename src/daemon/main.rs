@@ -14,10 +14,10 @@ use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
 use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
 use pushup::proxy::ca::PushupCa;
 use pushup::proxy::{start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHandler};
-use pushup::storage::StorageEngine;
+use pushup::storage::{CaptureMode, StorageEngine};
 
 #[derive(Parser)]
-#[command(name = "pushup", version = "1.0.4", about = "Low-memory Rust web/API security proxy & fuzzer")]
+#[command(name = "pushup", version = "1.1.0", about = "Low-memory Rust web/API security proxy & fuzzer")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -33,12 +33,18 @@ enum Commands {
         ui_port: u16,
         #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
         bind: IpAddr,
+        #[arg(long)]
+        proxy_bind: Option<IpAddr>,
+        #[arg(long)]
+        ui_bind: Option<IpAddr>,
         #[arg(long, default_value_t = false)]
         allow_remote: bool,
         #[arg(long, default_value_t = false)]
         allow_loopback_upstream: bool,
         #[arg(long, default_value_t = false)]
         insecure: bool,
+        #[arg(long, value_enum, default_value_t = CliCaptureMode::Balanced)]
+        capture_mode: CliCaptureMode,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -50,14 +56,46 @@ enum Commands {
         source: CliSource,
         #[arg(long, value_enum, default_value_t = CliBodyMode::Preview)]
         body_mode: CliBodyMode,
+        #[arg(long, value_delimiter = ',')]
+        redact_headers: Vec<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
     /// Run incremental mark-and-sweep garbage collection
     Gc {
+        #[arg(long, default_value_t = false)]
+        offline: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Prune history records older than N days
+    Prune {
+        #[arg(long, default_value_t = 30)]
+        keep_days: u64,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Show storage status and counts.
+    Status {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Run stdio JSON-RPC 2.0 MCP server for AI assistants.
+    Mcp {
+        #[arg(long)]
+        allow_active: bool,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum CliCaptureMode {
+    Balanced,
+    Durable,
+    BestEffort,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -90,20 +128,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             proxy_port,
             ui_port,
             bind,
+            proxy_bind,
+            ui_bind,
             allow_remote,
             allow_loopback_upstream,
             insecure,
+            capture_mode,
             data_dir,
         } => {
-            if !bind.is_loopback() && !allow_remote {
+            let p_bind = proxy_bind.unwrap_or(bind);
+            let u_bind = ui_bind.unwrap_or(bind);
+            if (!p_bind.is_loopback() || !u_bind.is_loopback()) && !allow_remote {
                 return Err(format!(
-                    "Refusing to bind non-loopback address {bind} without --allow-remote"
+                    "Refusing to bind non-loopback address (proxy={p_bind}, ui={u_bind}) without --allow-remote"
                 )
                 .into());
             }
-            if !bind.is_loopback() {
+            if !p_bind.is_loopback() || !u_bind.is_loopback() {
                 eprintln!(
-                    "WARNING: binding to non-loopback address {bind} (--allow-remote enabled)"
+                    "WARNING: binding to non-loopback address (proxy={p_bind}, ui={u_bind}, --allow-remote enabled)"
                 );
             }
             if insecure {
@@ -114,7 +157,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
             let dir = resolve_data_dir(data_dir);
             let (ws_tx, _) = broadcast::channel(256);
-            let storage = Arc::new(StorageEngine::open_with_ws(&dir, Some(ws_tx.clone()))?);
+            let mode = match capture_mode {
+                CliCaptureMode::Balanced => CaptureMode::Balanced,
+                CliCaptureMode::Durable => CaptureMode::Durable,
+                CliCaptureMode::BestEffort => CaptureMode::BestEffort,
+            };
+            let storage = Arc::new(StorageEngine::open_with_mode(
+                &dir,
+                Some(ws_tx.clone()),
+                mode,
+            )?);
             let (ca_crt, _ca_key, ca) = PushupCa::load_or_create(&dir)?;
             let (auth, bootstrap) = AuthState::init(&dir, ui_port)?;
 
@@ -135,6 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let storage_for_shutdown = storage.clone();
             let fuzz_cancels = Arc::new(Mutex::new(HashMap::new()));
             let fuzz_cancels_for_shutdown = fuzz_cancels.clone();
+            let fuzz_pauses = Arc::new(Mutex::new(HashMap::new()));
             let fuzz_tracker = FuzzTaskTracker::default();
             let fuzz_tracker_for_shutdown = fuzz_tracker.clone();
             let handler_for_shutdown = handler.clone();
@@ -142,21 +195,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 auth,
                 storage,
                 proxy_handler: handler.clone(),
-                replay_client: ReplayClient::new(insecure),
+                replay_client: ReplayClient::new_with_policy(
+                    insecure,
+                    allow_loopback_upstream || !allow_remote,
+                ),
                 insecure,
                 global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
                 fuzz_cancels,
+                fuzz_pauses,
                 fuzz_tracker,
                 ws_tx,
             };
 
-            let proxy_addr = SocketAddr::new(bind, proxy_port);
-            let ui_addr = SocketAddr::new(bind, ui_port);
+            let proxy_addr = SocketAddr::new(p_bind, proxy_port);
+            let ui_addr = SocketAddr::new(u_bind, ui_port);
+            let display_ui_host = if u_bind.is_unspecified() {
+                "127.0.0.1".to_owned()
+            } else {
+                u_bind.to_string()
+            };
 
-            println!("pushup v1.0.4 started");
+            println!("pushup v1.1.0 started");
             println!("  Proxy:   http://{proxy_addr}");
             println!("  Root CA: {}", ca_crt.display());
-            println!("  Web UI:  http://{ui_addr}/#bootstrap={bootstrap}");
+            println!("  Web UI:  http://{display_ui_host}:{ui_port}/#bootstrap={bootstrap}");
 
             let (shutdown_tx, _) = tokio::sync::watch::channel(false);
             let mut proxy_rx = shutdown_tx.subscribe();
@@ -197,6 +259,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             out,
             source,
             body_mode,
+            redact_headers,
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
@@ -212,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     CliBodyMode::Full => BodyMode::Full,
                     CliBodyMode::HashOnly => BodyMode::HashOnly,
                 },
+                redact_headers,
             };
             let stats = ParquetExporter::export(&storage, &out, &cfg)?;
             println!(
@@ -221,11 +285,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 out.display()
             );
         }
-        Commands::Gc { data_dir } => {
+        Commands::Gc { offline, data_dir } => {
             let dir = resolve_data_dir(data_dir);
             let storage = StorageEngine::open(&dir)?;
             let stats = storage.run_gc(pushup::storage::gc::current_time_ms())?;
+            if stats.skipped_due_to_export_lease && !offline {
+                return Err("GC skipped due to active export lease".into());
+            }
             println!("{stats:?}");
+        }
+        Commands::Prune {
+            keep_days,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir);
+            let cutoff_ms = pushup::storage::gc::current_time_ms()
+                - (keep_days as i64) * 24 * 60 * 60 * 1000;
+            let conn = rusqlite::Connection::open(dir.join("pushup.db"))?;
+            let deleted = conn.execute(
+                "DELETE FROM requests WHERE ts_ms < ?1",
+                rusqlite::params![cutoff_ms],
+            )?;
+            println!("Pruned {deleted} request records older than {keep_days} days");
+        }
+        Commands::Status { data_dir } => {
+            let dir = resolve_data_dir(data_dir);
+            let db_path = dir.join("pushup.db");
+            let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let storage = StorageEngine::open(&dir)?;
+            let (requests, fuzz_runs) = storage.with_reader(0, |conn| {
+                let reqs: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?;
+                let runs: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM fuzz_runs", [], |r| r.get(0))?;
+                Ok((reqs, runs))
+            })?;
+            println!(
+                "db={} size_bytes={} requests={} fuzz_runs={}",
+                db_path.display(),
+                db_size,
+                requests,
+                fuzz_runs
+            );
+        }
+        Commands::Mcp {
+            allow_active,
+            insecure,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir);
+            pushup::daemon::mcp::run_mcp_stdio(&dir, allow_active, insecure)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
         }
     }
     Ok(())

@@ -8,7 +8,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">pushup <span class="badge">v1.0.4</span></div>
+    <div class="brand">pushup <span class="badge">v1.1.0</span></div>
     <nav class="tabs" id="nav-tabs">
       <button data-tab="proxy" class="active">Proxy</button>
       <button data-tab="intercept">Intercept</button>
@@ -32,30 +32,50 @@
       <div class="controls">
         <label><input type="checkbox" id="chk-intercept-req"> Intercept Requests</label>
         <label><input type="checkbox" id="chk-intercept-resp"> Intercept Responses</label>
+        <label>Max Pending <input type="number" id="intercept-max-pending" value="64" min="1" max="1024" style="width:70px"></label>
+        <label>Timeout (s) <input type="number" id="intercept-timeout" value="60" min="1" max="3600" style="width:70px"></label>
+        <select id="intercept-overflow">
+          <option value="drop">On Overflow/Timeout: Drop (502)</option>
+          <option value="reject">On Overflow/Timeout: Reject (503)</option>
+        </select>
         <button id="btn-save-intercept">Apply</button>
       </div>
+      <div id="intercept-warning" style="color:#5fc9e0;margin:6px 0;"></div>
       <div id="intercept-list"></div>
     </section>
 
     <section id="tab-history" class="panel">
       <h2>History</h2>
       <div class="controls">
-        <input type="text" id="history-q" placeholder="FTS5 search (requests + blobs)...">
+        <input type="text" id="history-q" placeholder="Search traffic...">
+        <select id="history-search-mode">
+          <option value="literal">Literal</option>
+          <option value="fts">FTS5</option>
+        </select>
         <input type="text" id="history-host" placeholder="Filter host">
         <button id="btn-history-search">Search</button>
         <button id="btn-history-prev" disabled>Prev</button>
         <span id="history-page-info">Page 1</span>
         <button id="btn-history-next" disabled>Next</button>
+        <button id="btn-history-clear">Clear All</button>
       </div>
+      <div id="history-error" style="color:#ff6b6b;margin:4px 0;"></div>
       <div class="split">
         <table id="history-table">
           <thead><tr><th>ID</th><th>Method</th><th>Host</th><th>Path</th><th>Status</th><th>ms</th><th>State</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="detail">
-          <h3>Response Preview (Sandboxed)</h3>
+          <div class="controls" id="history-detail-tabs">
+            <button data-view="meta" class="active">Metadata</button>
+            <button data-view="req">Request</button>
+            <button data-view="resp">Response</button>
+            <button data-view="hex">Hex</button>
+            <button data-view="preview">Preview</button>
+            <button id="btn-history-delete" disabled>Delete</button>
+          </div>
           <pre id="history-req-meta"></pre>
-          <iframe id="history-preview-frame" sandbox=""></iframe>
+          <iframe id="history-preview-frame" sandbox="" style="display:none;"></iframe>
         </div>
       </div>
     </section>
@@ -64,6 +84,7 @@
       <h2>Replay</h2>
       <div class="controls">
         <input type="text" id="replay-url" placeholder="https://example.com">
+        <label><input type="checkbox" id="replay-allow-oos"> Allow Out-of-Scope</label>
         <button id="btn-replay-send">Send</button>
       </div>
       <textarea id="replay-raw" rows="10" placeholder="GET / HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
@@ -80,25 +101,52 @@
           <option value="pitchfork">Pitchfork</option>
           <option value="cluster_bomb">Cluster-Bomb</option>
         </select>
+        <input type="number" id="fuzz-rate-limit" placeholder="Req/s (opt)" min="1" style="width:110px">
+        <label><input type="checkbox" id="fuzz-allow-oos"> Out-of-Scope</label>
         <button id="btn-fuzz-start">Start Fuzz</button>
+        <button id="btn-fuzz-pause" disabled>Pause</button>
+        <button id="btn-fuzz-resume" disabled>Resume</button>
         <button id="btn-fuzz-cancel" disabled>Cancel</button>
       </div>
-      <textarea id="fuzz-template" rows="6" placeholder="GET /item?id=§1§ HTTP/1.1&#10;Host: 127.0.0.1&#10;&#10;"></textarea>
-      <textarea id="fuzz-wordlist" rows="4" placeholder="One payload per line (separate multiple wordlists with a --- line)"></textarea>
+      <textarea id="fuzz-template" rows="5" placeholder="GET /item?id=§1§ HTTP/1.1&#10;Host: 127.0.0.1&#10;&#10;"></textarea>
+      <textarea id="fuzz-wordlist" rows="3" placeholder="One payload per line (separate multiple wordlists with a --- line)"></textarea>
       <pre id="fuzz-status"></pre>
+      <div class="controls">
+        <button id="btn-fuzz-refresh" disabled>Load Results</button>
+      </div>
+      <table id="fuzz-results-table">
+        <thead><tr><th>Attempt</th><th>Payload</th><th>Status</th><th>Size</th><th>ms</th><th>Error</th></tr></thead>
+        <tbody></tbody>
+      </table>
     </section>
 
     <section id="tab-match-replace" class="panel">
       <h2>Match &amp; Replace</h2>
-      <p>Configure JSON array of rules:</p>
-      <textarea id="mr-json" rows="10">[]</textarea>
+      <div class="controls">
+        <select id="mr-target">
+          <option value="req_header">Req Header</option>
+          <option value="req_body">Req Body</option>
+          <option value="resp_header">Resp Header</option>
+          <option value="resp_body">Resp Body</option>
+        </select>
+        <input type="text" id="mr-pattern" placeholder="Pattern">
+        <input type="text" id="mr-replacement" placeholder="Replacement">
+        <label><input type="checkbox" id="mr-regex"> Regex</label>
+        <button id="btn-mr-add">Add Rule</button>
+      </div>
+      <textarea id="mr-json" rows="8">[]</textarea>
       <button id="btn-mr-save">Save Rules</button>
     </section>
 
     <section id="tab-scope" class="panel">
       <h2>Scope</h2>
-      <p>Configure JSON array of scope rules (empty = capture all):</p>
-      <textarea id="scope-json" rows="10">[]</textarea>
+      <div class="controls">
+        <input type="text" id="scope-pattern" placeholder="Host/path pattern (e.g. api.example.com)">
+        <label><input type="checkbox" id="scope-include" checked> Include</label>
+        <label><input type="checkbox" id="scope-regex"> Regex</label>
+        <button id="btn-scope-add">Add Rule</button>
+      </div>
+      <textarea id="scope-json" rows="8">[]</textarea>
       <button id="btn-scope-save">Save Scope</button>
     </section>
   </main>

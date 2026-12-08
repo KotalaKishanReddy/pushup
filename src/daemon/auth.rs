@@ -8,6 +8,18 @@ use std::time::{Duration, Instant};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use tokio::sync::Mutex;
 
+/// Constant-time byte slice comparison to prevent timing side-channels on tokens.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Bootstrap code TTL (60 s).
 pub const BOOTSTRAP_TTL: Duration = Duration::from_secs(60);
 /// One-time WebSocket ticket TTL (30 s).
@@ -183,7 +195,7 @@ impl AuthState {
             .and_then(|v| v.to_str().ok())
         {
             if let Some(tok) = auth.strip_prefix("Bearer ") {
-                if tok == self.bearer_token {
+                if ct_eq(tok.as_bytes(), self.bearer_token.as_bytes()) {
                     return Ok(());
                 }
             }
@@ -201,7 +213,7 @@ impl AuthState {
                 .get("x-csrf-token")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if got != expected_csrf {
+            if !ct_eq(got.as_bytes(), expected_csrf.as_bytes()) {
                 return Err(StatusCode::FORBIDDEN);
             }
         }

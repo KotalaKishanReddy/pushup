@@ -46,6 +46,7 @@ pub enum BodyMode {
 pub struct ExportConfig {
     pub source: ExportSource,
     pub body_mode: BodyMode,
+    pub redact_headers: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -148,26 +149,71 @@ impl ParquetExporter {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
             .build();
-        let file = File::create(out_path)?;
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let file = tmp.reopen()?;
         let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
         let mut stats = ExportStats::default();
+        let redact_set: Vec<String> = cfg
+            .redact_headers
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
 
         if matches!(cfg.source, ExportSource::Proxy | ExportSource::All) {
-            Self::export_table(storage, &lease_id, true, cfg.body_mode, &schema, &mut writer, &mut stats)?;
+            Self::export_table(
+                storage,
+                &lease_id,
+                true,
+                cfg.body_mode,
+                &redact_set,
+                &schema,
+                &mut writer,
+                &mut stats,
+            )?;
         }
         if matches!(cfg.source, ExportSource::Fuzzer | ExportSource::All) {
-            Self::export_table(storage, &lease_id, false, cfg.body_mode, &schema, &mut writer, &mut stats)?;
+            Self::export_table(
+                storage,
+                &lease_id,
+                false,
+                cfg.body_mode,
+                &redact_set,
+                &schema,
+                &mut writer,
+                &mut stats,
+            )?;
         }
 
         writer.close()?;
+        tmp.persist(out_path)?;
+
+        let parquet_bytes = std::fs::read(out_path)?;
+        let parquet_blake3 = blake3::hash(&parquet_bytes).to_hex().to_string();
+        let manifest_path = Path::new(&format!("{}.manifest.json", out_path.display())).to_path_buf();
+        let manifest = serde_json::json!({
+            "schema_version": "2",
+            "rows_exported": stats.rows_exported,
+            "row_groups_flushed": stats.row_groups_flushed,
+            "parquet_blake3": parquet_blake3,
+            "redacted_headers": redact_set,
+        });
+        std::fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
         Ok(stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export_table(
         storage: &StorageEngine,
         lease_id: &str,
         is_proxy: bool,
         body_mode: BodyMode,
+        redact_headers: &[String],
         schema: &Arc<Schema>,
         writer: &mut ArrowWriter<File>,
         stats: &mut ExportStats,
@@ -179,9 +225,19 @@ impl ParquetExporter {
                 crate::storage::gc::current_time_ms() + EXPORT_LEASE_TTL_MS,
             )?;
 
-            let chunk = Self::fetch_chunk(storage, is_proxy, last_id)?;
+            let mut chunk = Self::fetch_chunk(storage, is_proxy, last_id)?;
             if chunk.is_empty() {
                 break;
+            }
+            if !redact_headers.is_empty() {
+                for row in &mut chunk {
+                    if let Some(ref mut h) = row.req_headers_json {
+                        *h = redact_headers_json(h, redact_headers);
+                    }
+                    if let Some(ref mut h) = row.resp_headers_json {
+                        *h = redact_headers_json(h, redact_headers);
+                    }
+                }
             }
             last_id = chunk.last().map(|r| r.id).unwrap_or(last_id);
 
@@ -425,6 +481,27 @@ impl BatchAccumulator {
     }
 }
 
+fn redact_headers_json(raw_json: &str, redact_headers: &[String]) -> String {
+    if let Ok(mut pairs) = serde_json::from_str::<Vec<(String, String)>>(raw_json) {
+        for (k, v) in &mut pairs {
+            if redact_headers.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+                *v = "[REDACTED]".to_owned();
+            }
+        }
+        return serde_json::to_string(&pairs).unwrap_or_else(|_| raw_json.to_owned());
+    }
+    if let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_json)
+    {
+        for (k, v) in &mut map {
+            if redact_headers.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+                *v = serde_json::Value::String("[REDACTED]".to_owned());
+            }
+        }
+        return serde_json::to_string(&map).unwrap_or_else(|_| raw_json.to_owned());
+    }
+    raw_json.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +531,7 @@ mod tests {
                 resp_size_bytes: 300_000,
                 is_truncated: false,
                 capture_state: crate::storage::CaptureState::Complete,
+                error_text: None,
             },
             None,
             None,
@@ -470,6 +548,7 @@ mod tests {
             &ExportConfig {
                 source: ExportSource::All,
                 body_mode: BodyMode::Preview,
+                redact_headers: vec![],
             },
         )
         .unwrap();

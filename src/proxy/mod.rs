@@ -9,6 +9,7 @@ use std::time::Instant;
 use hudsucker::{HttpContext, HttpHandler, RequestOrResponse};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::connect::HttpConnector;
 use tokio::sync::{broadcast, RwLock, Semaphore};
 
 use crate::daemon::auth::{b64_encode, random_hex};
@@ -21,7 +22,7 @@ use self::handler::{
     is_in_scope, is_loop_target, is_loopback_or_link_local, is_ssrf_blocked_upstream,
     parse_edited_request, parse_edited_response, serialize_request_wire, serialize_response_wire,
     try_buffer_body_capped, ChainedBody, InterceptDecision, InterceptState, MatchReplaceBudget,
-    PendingInterceptInfo, MATCH_REPLACE_MAX_BODY_BYTES,
+    PendingInterceptInfo, PolicyResolver, MATCH_REPLACE_MAX_BODY_BYTES,
 };
 use self::tee_body::{CapturedPayload, TeeBody, TeeCompletion, TeeMetrics, GLOBAL_CAPTURE_BUDGET_BYTES};
 
@@ -36,8 +37,7 @@ pub struct ProxyConfig {
     pub instance_id: String,
 }
 
-#[derive(Clone)]
-struct InFlightRequest {
+struct InFlightInner {
     started_at: Instant,
     ts_ms: i64,
     protocol: String,
@@ -48,6 +48,46 @@ struct InFlightRequest {
     req_mime: Option<String>,
     req_encoding: Option<String>,
     req_body: Arc<Mutex<Option<TeeCompletion>>>,
+    storage: Arc<StorageEngine>,
+}
+
+struct InFlightGuard {
+    inner: Mutex<Option<InFlightInner>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.lock().unwrap().take() {
+            let req_comp = inner.req_body.lock().unwrap().take();
+            drop(req_comp);
+            let record = CaptureRecord {
+                ts_ms: inner.ts_ms,
+                protocol: std::mem::take(&mut inner.protocol),
+                host: std::mem::take(&mut inner.host),
+                method: std::mem::take(&mut inner.method),
+                path: std::mem::take(&mut inner.path),
+                status: None,
+                latency_ms: inner.started_at.elapsed().as_millis() as i64,
+                req_headers_json: std::mem::take(&mut inner.req_headers_json),
+                resp_headers_json: None,
+                req_blob_hash: None,
+                resp_blob_hash: None,
+                req_size_bytes: 0,
+                resp_size_bytes: 0,
+                is_truncated: false,
+                capture_state: CaptureState::Failed,
+                error_text: Some("upstream transport error or aborted".to_owned()),
+            };
+            inner.storage.ingest().try_send_capture(
+                record,
+                inner.req_mime.take(),
+                inner.req_encoding.take(),
+                None,
+                None,
+                256,
+            );
+        }
+    }
 }
 
 /// Maximum concurrent `spawn_blocking` CAS persistence tasks.
@@ -67,7 +107,7 @@ pub struct PushupHttpHandler {
     pub tee_metrics: Arc<TeeMetrics>,
     pub mr_budget: MatchReplaceBudget,
     pub ws_tx: broadcast::Sender<String>,
-    in_flight: Option<InFlightRequest>,
+    in_flight: Option<Arc<InFlightGuard>>,
 }
 
 impl PushupHttpHandler {
@@ -279,7 +319,7 @@ impl HttpHandler for PushupHttpHandler {
                         })
                         .await;
                     match decision {
-                        InterceptDecision::Drop => {
+                        Ok(InterceptDecision::Drop) => {
                             self.in_flight = None;
                             return Response::builder()
                                 .status(StatusCode::BAD_GATEWAY)
@@ -287,26 +327,48 @@ impl HttpHandler for PushupHttpHandler {
                                 .unwrap()
                                 .into();
                         }
-                        InterceptDecision::Forward {
+                        Ok(InterceptDecision::Forward {
                             modified_raw: Some(edited),
-                        } => {
-                            if let Some((new_req, _)) =
-                                parse_edited_request(&edited, &parts.uri, parts.version)
-                            {
-                                new_req
-                            } else {
-                                self.in_flight = None;
-                                return Response::builder()
-                                    .status(StatusCode::BAD_GATEWAY)
-                                    .body(hudsucker::Body::from("Invalid edited HTTP request"))
-                                    .unwrap()
-                                    .into();
+                        }) => {
+                            match parse_edited_request(&edited, &parts.uri, parts.version) {
+                                Ok((new_req, _)) => new_req,
+                                Err(err) => {
+                                    self.in_flight = None;
+                                    return Response::builder()
+                                        .status(StatusCode::BAD_GATEWAY)
+                                        .body(hudsucker::Body::from(format!(
+                                            "Invalid edited HTTP request: {err}"
+                                        )))
+                                        .unwrap()
+                                        .into();
+                                }
                             }
                         }
-                        InterceptDecision::Forward { modified_raw: None } => Request::from_parts(
+                        Ok(InterceptDecision::Forward { modified_raw: None }) => Request::from_parts(
                             parts,
                             bytes_and_trailers_to_hudsucker_body(buf, trailers),
                         ),
+                        Err(reason) => {
+                            let _ = self.ws_tx.send(
+                                serde_json::json!({
+                                    "type": "intercept_overflow",
+                                    "data": { "reason": reason }
+                                })
+                                .to_string(),
+                            );
+                            let action = self.intercept.overflow_action.read().await.clone();
+                            let code = if action == "reject" {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
+                            self.in_flight = None;
+                            return Response::builder()
+                                .status(code)
+                                .body(hudsucker::Body::from(reason))
+                                .unwrap()
+                                .into();
+                        }
                     }
                 }
                 Err((frames, tail)) => {
@@ -318,26 +380,29 @@ impl HttpHandler for PushupHttpHandler {
         // 3. TeeBody
         let req_slot = Arc::new(Mutex::new(None));
         let req_slot_cb = req_slot.clone();
-        self.in_flight = Some(InFlightRequest {
-            started_at: Instant::now(),
-            ts_ms: current_time_ms(),
-            protocol: format!("{:?}", req.version()),
-            host: req
-                .uri()
-                .host()
-                .map(ToOwned::to_owned)
-                .unwrap_or(host),
-            method: req.method().as_str().to_owned(),
-            path: req
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str().to_owned())
-                .unwrap_or(path),
-            req_headers_json: headers_to_json(req.headers()),
-            req_mime: header_str(req.headers(), hyper::header::CONTENT_TYPE),
-            req_encoding: header_str(req.headers(), hyper::header::CONTENT_ENCODING),
-            req_body: req_slot,
-        });
+        self.in_flight = Some(Arc::new(InFlightGuard {
+            inner: Mutex::new(Some(InFlightInner {
+                started_at: Instant::now(),
+                ts_ms: current_time_ms(),
+                protocol: format!("{:?}", req.version()),
+                host: req
+                    .uri()
+                    .host()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(host),
+                method: req.method().as_str().to_owned(),
+                path: req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_owned())
+                    .unwrap_or(path),
+                req_headers_json: headers_to_json(req.headers()),
+                req_mime: header_str(req.headers(), hyper::header::CONTENT_TYPE),
+                req_encoding: header_str(req.headers(), hyper::header::CONTENT_ENCODING),
+                req_body: req_slot,
+                storage: self.storage.clone(),
+            })),
+        }));
 
         let sem = self.tee_semaphore.clone();
         let metrics = self.tee_metrics.clone();
@@ -353,7 +418,10 @@ impl HttpHandler for PushupHttpHandler {
         _ctx: &HttpContext,
         mut res: Response<hudsucker::Body>,
     ) -> Response<hudsucker::Body> {
-        let Some(req_info) = self.in_flight.take() else {
+        let Some(guard) = self.in_flight.take() else {
+            return res;
+        };
+        let Some(req_info) = guard.inner.lock().unwrap().take() else {
             return res;
         };
 
@@ -419,30 +487,50 @@ impl HttpHandler for PushupHttpHandler {
                         })
                         .await;
                     match decision {
-                        InterceptDecision::Drop => {
+                        Ok(InterceptDecision::Drop) => {
                             return Response::builder()
                                 .status(StatusCode::BAD_GATEWAY)
                                 .body(hudsucker::Body::empty())
                                 .unwrap();
                         }
-                        InterceptDecision::Forward {
+                        Ok(InterceptDecision::Forward {
                             modified_raw: Some(edited),
-                        } => {
-                            if let Some((new_res, _)) =
-                                parse_edited_response(&edited, parts.version)
-                            {
-                                new_res
-                            } else {
-                                return Response::builder()
-                                    .status(StatusCode::BAD_GATEWAY)
-                                    .body(hudsucker::Body::from("Invalid edited HTTP response"))
-                                    .unwrap();
+                        }) => {
+                            match parse_edited_response(&edited, parts.version) {
+                                Ok((new_res, _)) => new_res,
+                                Err(err) => {
+                                    return Response::builder()
+                                        .status(StatusCode::BAD_GATEWAY)
+                                        .body(hudsucker::Body::from(format!(
+                                            "Invalid edited HTTP response: {err}"
+                                        )))
+                                        .unwrap();
+                                }
                             }
                         }
-                        InterceptDecision::Forward { modified_raw: None } => Response::from_parts(
+                        Ok(InterceptDecision::Forward { modified_raw: None }) => Response::from_parts(
                             parts,
                             bytes_and_trailers_to_hudsucker_body(buf, trailers),
                         ),
+                        Err(reason) => {
+                            let _ = self.ws_tx.send(
+                                serde_json::json!({
+                                    "type": "intercept_overflow",
+                                    "data": { "reason": reason }
+                                })
+                                .to_string(),
+                            );
+                            let action = self.intercept.overflow_action.read().await.clone();
+                            let code = if action == "reject" {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
+                            return Response::builder()
+                                .status(code)
+                                .body(hudsucker::Body::from(reason))
+                                .unwrap();
+                        }
                     }
                 }
                 Err((frames, tail)) => {
@@ -474,13 +562,13 @@ impl HttpHandler for PushupHttpHandler {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let record = CaptureRecord {
                     ts_ms: req_info.ts_ms,
-                    protocol: req_info.protocol,
-                    host: req_info.host,
-                    method: req_info.method,
-                    path: req_info.path,
+                    protocol: req_info.protocol.clone(),
+                    host: req_info.host.clone(),
+                    method: req_info.method.clone(),
+                    path: req_info.path.clone(),
                     status,
                     latency_ms,
-                    req_headers_json: req_info.req_headers_json,
+                    req_headers_json: req_info.req_headers_json.clone(),
                     resp_headers_json,
                     req_blob_hash: None,
                     resp_blob_hash: None,
@@ -488,11 +576,12 @@ impl HttpHandler for PushupHttpHandler {
                     resp_size_bytes: 0,
                     is_truncated: false,
                     capture_state: CaptureState::Dropped,
+                    error_text: None,
                 };
                 storage.ingest().try_send_capture(
                     record,
-                    req_info.req_mime,
-                    req_info.req_encoding,
+                    req_info.req_mime.clone(),
+                    req_info.req_encoding.clone(),
                     resp_mime,
                     resp_encoding,
                     256,
@@ -500,6 +589,14 @@ impl HttpHandler for PushupHttpHandler {
                 return;
             };
             let storage_bg = storage.clone();
+            let req_headers_json = req_info.req_headers_json.clone();
+            let protocol = req_info.protocol.clone();
+            let host = req_info.host.clone();
+            let method = req_info.method.clone();
+            let path = req_info.path.clone();
+            let req_mime = req_info.req_mime.clone();
+            let req_encoding = req_info.req_encoding.clone();
+            let ts_ms = req_info.ts_ms;
             tokio::task::spawn_blocking(move || {
                 let _cas_guard = _cas_permit;
                 let (req_hash, req_trunc, req_len, req_dropped, req_failed) =
@@ -518,14 +615,14 @@ impl HttpHandler for PushupHttpHandler {
                 };
 
                 let record = CaptureRecord {
-                    ts_ms: req_info.ts_ms,
-                    protocol: req_info.protocol,
-                    host: req_info.host,
-                    method: req_info.method,
-                    path: req_info.path,
+                    ts_ms,
+                    protocol,
+                    host,
+                    method,
+                    path,
                     status,
                     latency_ms,
-                    req_headers_json: req_info.req_headers_json,
+                    req_headers_json,
                     resp_headers_json,
                     req_blob_hash: req_hash,
                     resp_blob_hash: resp_hash,
@@ -533,11 +630,12 @@ impl HttpHandler for PushupHttpHandler {
                     resp_size_bytes: resp_len,
                     is_truncated: req_trunc || resp_trunc,
                     capture_state,
+                    error_text: None,
                 };
                 storage_bg.ingest().try_send_capture(
                     record,
-                    req_info.req_mime,
-                    req_info.req_encoding,
+                    req_mime,
+                    req_encoding,
                     resp_mime,
                     resp_encoding,
                     req_len + resp_len + 256,
@@ -568,12 +666,18 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let tls_cfg = build_tls_client_config(handler.config.insecure_upstream_tls);
+    let allow_private =
+        handler.config.allow_loopback_upstream || !handler.config.allow_remote;
+    let mut http_conn = HttpConnector::new_with_resolver(PolicyResolver {
+        allow_private_and_loopback: allow_private,
+    });
+    http_conn.enforce_http(false);
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls_cfg)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .build();
+        .wrap_connector(http_conn);
 
     let proxy = hudsucker::Proxy::builder()
         .with_addr(addr)

@@ -136,6 +136,21 @@ impl CasStore {
             Err(e) => Err(e),
         }
     }
+
+    /// Verifies a stored CAS blob's decompressed contents match its BLAKE3 hex filename.
+    pub fn verify_blob(&self, hash_hex: &str) -> io::Result<bool> {
+        let path = self.blob_path(hash_hex)?;
+        let file = File::open(path)?;
+        match zstd::stream::decode_all(file) {
+            Ok(bytes) => Ok(blake3::hash(&bytes).to_hex().as_str() == hash_hex),
+            Err(e)
+                if e.kind() == io::ErrorKind::Other || e.kind() == io::ErrorKind::InvalidData =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn touch_blob(path: &Path) {

@@ -1,8 +1,10 @@
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::Path;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +29,13 @@ fn read_vm_hwm_kb() -> Option<u64> {
         }
     }
     None
+}
+
+fn gen_gzip_body(id: usize) -> Vec<u8> {
+    let raw = gen_incompressible_body(id);
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw).unwrap();
+    enc.finish().unwrap()
 }
 
 fn gen_incompressible_body(id: usize) -> Vec<u8> {
@@ -62,7 +71,17 @@ fn main() {
         let upstream_addr = upstream_listener.local_addr().unwrap();
         let upstream_router = Router::new().route(
             "/bench/{id}",
-            get(|Path(id): Path<usize>| async move { gen_incompressible_body(id) }),
+            get(|Path(id): Path<usize>| async move {
+                if id % 2 == 1 {
+                    (
+                        [(axum::http::header::CONTENT_ENCODING, "gzip")],
+                        gen_gzip_body(id),
+                    )
+                        .into_response()
+                } else {
+                    gen_incompressible_body(id).into_response()
+                }
+            }),
         );
         tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, upstream_router).await;
@@ -175,7 +194,12 @@ fn main() {
                 .parse()
                 .unwrap();
             let stored = storage.cas().read_bytes(&hash).unwrap();
-            assert_eq!(stored, gen_incompressible_body(id));
+            let expected = if id % 2 == 1 {
+                gen_gzip_body(id)
+            } else {
+                gen_incompressible_body(id)
+            };
+            assert_eq!(stored, expected);
         }
 
         latencies_us.sort_unstable();

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -19,6 +20,7 @@ use hudsucker::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use hudsucker::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use hyper_rustls::ConfigBuilderExt;
+use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 use tokio::sync::{oneshot, Mutex, RwLock, Semaphore};
 
@@ -219,6 +221,85 @@ fn extract_host_only(uri: &Uri, headers: &HeaderMap) -> Option<(String, Option<u
     Some((host_only, port))
 }
 
+/// Returns `true` if `ip` belongs to loopback, link-local, RFC1918/ULA private, CGNAT, multicast, or unspecified ranges.
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+        }
+    }
+}
+
+/// Connection-time DNS resolver enforcing `is_disallowed_ip` before `HttpConnector` dials.
+#[derive(Clone, Debug)]
+pub struct PolicyResolver {
+    pub allow_private_and_loopback: bool,
+}
+
+impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for PolicyResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: hyper_util::client::legacy::connect::dns::Name) -> Self::Future {
+        let allow = self.allow_private_and_loopback;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+                if !allow && is_disallowed_ip(ip) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("blocked disallowed destination IP: {ip}"),
+                    ));
+                }
+                return Ok(vec![SocketAddr::new(ip, 0)].into_iter());
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for {host}"),
+                ));
+            }
+            if !allow {
+                for sa in &addrs {
+                    if is_disallowed_ip(sa.ip()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("blocked disallowed resolved IP {} for {host}", sa.ip()),
+                        ));
+                    }
+                }
+            }
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
 /// Checks if a host string is loopback or link-local (`127.0.0.0/8`, `::1`, `localhost`, `169.254.0.0/16`).
 pub fn is_loopback_or_link_local(host_only: &str) -> bool {
     if host_only == "localhost" || host_only == "0.0.0.0" {
@@ -270,7 +351,7 @@ pub fn is_ssrf_blocked_upstream(
     is_loopback_or_link_local(&host_only)
 }
 
-/// Applies ordered header `Match & Replace` rules.
+/// Applies ordered header `Match & Replace` rules while preserving untouched headers and duplicates verbatim.
 pub fn apply_header_rules(
     headers: &mut HeaderMap,
     rules: &[MatchReplaceRule],
@@ -286,94 +367,123 @@ pub fn apply_header_rules(
     }
 
     let mut rebuilt = HeaderMap::with_capacity(headers.len());
+    let mut changed = false;
     for (name, val) in headers.iter() {
-        let line = format!("{}: {}", name.as_str(), val.to_str().unwrap_or(""));
-        let mut out = line;
+        let mut line = Vec::with_capacity(name.as_str().len() + 2 + val.as_bytes().len());
+        line.extend_from_slice(name.as_str().as_bytes());
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(val.as_bytes());
+
+        let orig_line = line.clone();
+        let mut rule_ok = true;
         for rule in &active {
-            if rule.is_regex {
-                if let Ok(re) = Regex::new(&rule.pattern) {
-                    out = re.replace_all(&out, rule.replacement.as_str()).into_owned();
-                }
+            if let Some(updated) = try_replace_bytes_capped(
+                &line,
+                rule.pattern.as_bytes(),
+                rule.replacement.as_bytes(),
+                rule.is_regex,
+                64 * 1024,
+            ) {
+                line = updated;
             } else {
-                out = out.replace(&rule.pattern, &rule.replacement);
+                rule_ok = false;
+                break;
             }
         }
-        if let Some((k, v)) = out.split_once(':') {
+        if !rule_ok || line == orig_line {
+            rebuilt.append(name.clone(), val.clone());
+            continue;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let k = std::str::from_utf8(&line[..colon]).unwrap_or("").trim();
+            let v_slice = line[colon + 1..].trim_ascii();
             if let (Ok(hn), Ok(hv)) = (
-                hyper::header::HeaderName::from_bytes(k.trim().as_bytes()),
-                hyper::header::HeaderValue::from_str(v.trim()),
+                hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                hyper::header::HeaderValue::from_bytes(v_slice),
             ) {
                 rebuilt.append(hn, hv);
+                changed = true;
+                continue;
             }
         }
+        rebuilt.append(name.clone(), val.clone());
     }
-    *headers = rebuilt;
+    if changed {
+        *headers = rebuilt;
+    }
 }
 
 /// Maximum rewritten body output size for `Match & Replace` (4 MiB).
 pub const MATCH_REPLACE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Bounded literal/regex replacement that aborts if output exceeds `max_bytes`.
-pub fn try_replace_capped(
-    input: &str,
-    pattern: &str,
-    replacement: &str,
+/// Bounded binary-safe literal/regex replacement on `&[u8]` that aborts if output exceeds `max_bytes`.
+pub fn try_replace_bytes_capped(
+    input: &[u8],
+    pattern: &[u8],
+    replacement: &[u8],
     is_regex: bool,
     max_bytes: usize,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     if is_regex {
-        let Ok(re) = Regex::new(pattern) else {
-            return Some(input.to_owned());
+        let pat_str = std::str::from_utf8(pattern).ok()?;
+        let Ok(re) = BytesRegex::new(pat_str) else {
+            return Some(input.to_vec());
         };
-        let mut out = String::with_capacity(input.len().min(max_bytes));
+        let mut out = Vec::with_capacity(input.len().min(max_bytes));
         let mut last = 0usize;
-        let mut exp = String::new();
+        let mut exp = Vec::new();
         for caps in re.captures_iter(input) {
             let m = caps.get(0)?;
             let prefix_len = m.start() - last;
             if out.len().saturating_add(prefix_len) > max_bytes {
                 return None;
             }
-            out.push_str(&input[last..m.start()]);
+            out.extend_from_slice(&input[last..m.start()]);
             exp.clear();
             caps.expand(replacement, &mut exp);
             if out.len().saturating_add(exp.len()) > max_bytes {
                 return None;
             }
-            out.push_str(&exp);
+            out.extend_from_slice(&exp);
             last = m.end();
         }
         let tail_len = input.len() - last;
         if out.len().saturating_add(tail_len) > max_bytes {
             return None;
         }
-        out.push_str(&input[last..]);
+        out.extend_from_slice(&input[last..]);
         Some(out)
     } else {
         if pattern.is_empty() {
-            return Some(input.to_owned());
+            return Some(input.to_vec());
         }
-        let mut out = String::with_capacity(input.len().min(max_bytes));
+        let mut out = Vec::with_capacity(input.len().min(max_bytes));
         let mut last = 0usize;
-        for (idx, _) in input.match_indices(pattern) {
+        while let Some(rel) = input[last..].windows(pattern.len()).position(|w| w == pattern) {
+            let idx = last + rel;
             let prefix_len = idx - last;
-            if out.len().saturating_add(prefix_len).saturating_add(replacement.len()) > max_bytes {
+            if out
+                .len()
+                .saturating_add(prefix_len)
+                .saturating_add(replacement.len())
+                > max_bytes
+            {
                 return None;
             }
-            out.push_str(&input[last..idx]);
-            out.push_str(replacement);
+            out.extend_from_slice(&input[last..idx]);
+            out.extend_from_slice(replacement);
             last = idx + pattern.len();
         }
         let tail_len = input.len() - last;
         if out.len().saturating_add(tail_len) > max_bytes {
             return None;
         }
-        out.push_str(&input[last..]);
+        out.extend_from_slice(&input[last..]);
         Some(out)
     }
 }
 
-/// Applies ordered body `Match & Replace` rules on bodies `<= 1 MB`, decoding `gzip`/`br`/`zstd`
+/// Applies ordered binary-safe body `Match & Replace` rules on bodies `<= 1 MB`, decoding `gzip`/`br`/`zstd`
 /// with a strict `1 MB` decompressed output cap and `4 MB` rewritten output cap.
 pub fn apply_body_rules(
     headers: &mut HeaderMap,
@@ -410,22 +520,20 @@ pub fn apply_body_rules(
         _ => return None,
     };
 
-    let mut text = String::from_utf8_lossy(&decoded).into_owned();
-    let orig = text.clone();
+    let mut out = decoded.clone();
     for rule in active {
-        text = try_replace_capped(
-            &text,
-            &rule.pattern,
-            &rule.replacement,
+        out = try_replace_bytes_capped(
+            &out,
+            rule.pattern.as_bytes(),
+            rule.replacement.as_bytes(),
             rule.is_regex,
             MATCH_REPLACE_MAX_OUTPUT_BYTES,
         )?;
     }
-    if text == orig {
+    if out == decoded {
         return None;
     }
 
-    let out = text.into_bytes();
     headers.remove(hyper::header::CONTENT_ENCODING);
     let is_chunked = headers
         .get(hyper::header::TRANSFER_ENCODING)
@@ -489,65 +597,139 @@ pub fn serialize_response_wire(status: StatusCode, headers: &HeaderMap, body: &[
     out
 }
 
-/// Parses an edited raw HTTP request, preserving `orig_uri` scheme/authority, sanitizing
+/// Strictly parsed raw HTTP request wire components.
+pub struct ParsedRawRequest {
+    pub method: Method,
+    pub target: String,
+    pub version: Option<Version>,
+    pub headers: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+    pub body: Vec<u8>,
+}
+
+/// Strictly parses a raw HTTP/1.x wire request without silently defaulting method/path or dropping malformed headers.
+pub fn parse_raw_http_request(raw: &[u8], require_separator: bool) -> Result<ParsedRawRequest, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, p + 4))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, p + 2))
+        });
+
+    let (head_bytes, body) = match split {
+        Some((h_end, b_start)) => (&raw[..h_end], raw[b_start..].to_vec()),
+        None if !require_separator => (raw, Vec::new()),
+        None => return Err("missing HTTP header/body separator".to_owned()),
+    };
+
+    let head = std::str::from_utf8(head_bytes).map_err(|_| "non-UTF-8 HTTP headers".to_owned())?;
+    let mut lines = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let start = lines
+        .next()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| "empty HTTP request line".to_owned())?;
+    if start.contains('\0') {
+        return Err("NUL byte in request line".to_owned());
+    }
+
+    let mut parts = start.split(' ');
+    let method_str = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing HTTP method".to_owned())?;
+    let target = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing HTTP request target".to_owned())?
+        .to_owned();
+    let version = match parts.next() {
+        Some(ver_str) => {
+            if parts.next().is_some() {
+                return Err("unexpected extra tokens in request line".to_owned());
+            }
+            let v = match ver_str {
+                "HTTP/1.0" => Version::HTTP_10,
+                "HTTP/1.1" => Version::HTTP_11,
+                "HTTP/2" | "HTTP/2.0" => Version::HTTP_2,
+                _ => return Err(format!("unsupported HTTP version: {ver_str}")),
+            };
+            Some(v)
+        }
+        None => None,
+    };
+
+    let method = Method::from_bytes(method_str.as_bytes())
+        .map_err(|e| format!("invalid HTTP method: {e}"))?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(format!("malformed header line missing colon: {line}"));
+        };
+        let hn = hyper::header::HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| format!("invalid header name '{k}': {e}"))?;
+        let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
+            .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
+        headers.push((hn, hv));
+    }
+
+    Ok(ParsedRawRequest {
+        method,
+        target,
+        version,
+        headers,
+        body,
+    })
+}
+
+/// Strictly parses an edited raw HTTP request, preserving `orig_uri` scheme/authority, sanitizing
 /// hop-by-hop headers, and recalculating `Content-Length`.
 pub fn parse_edited_request(
     raw: &[u8],
     orig_uri: &Uri,
-    version: Version,
-) -> Option<(Request<hudsucker::Body>, Vec<u8>)> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| (p, p + 4))
-        .or_else(|| {
-            raw.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|p| (p, p + 2))
-        })?;
-    let head = std::str::from_utf8(&raw[..split.0]).ok()?;
-    let body = raw[split.1..].to_vec();
-
-    let mut lines = head.lines();
-    let start = lines.next()?;
-    let mut parts = start.split_whitespace();
-    let method = Method::from_bytes(parts.next()?.as_bytes()).ok()?;
-    let path_str = parts.next().unwrap_or("/");
-    let new_uri: Uri = if path_str.starts_with("http://") || path_str.starts_with("https://") {
-        path_str.parse().ok()?
+    default_version: Version,
+) -> Result<(Request<hudsucker::Body>, Vec<u8>), String> {
+    let parsed = parse_raw_http_request(raw, true)?;
+    let new_uri: Uri = if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+        parsed.target.parse().map_err(|e| format!("invalid URI: {e}"))?
     } else if let (Some(scheme), Some(auth)) = (orig_uri.scheme_str(), orig_uri.authority()) {
-        format!("{scheme}://{auth}{path_str}").parse().ok()?
+        format!("{scheme}://{auth}{}", parsed.target)
+            .parse()
+            .map_err(|e| format!("invalid URI: {e}"))?
     } else {
-        path_str.parse().ok()?
+        parsed.target.parse().map_err(|e| format!("invalid URI: {e}"))?
     };
 
-    let mut builder = Request::builder().method(method).uri(new_uri).version(version);
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if matches!(
-                kl.as_str(),
-                "content-length" | "transfer-encoding" | "connection"
-            ) {
-                continue;
-            }
-            builder = builder.header(k.trim(), v.trim());
+    let mut builder = Request::builder()
+        .method(parsed.method)
+        .uri(new_uri)
+        .version(parsed.version.unwrap_or(default_version));
+    for (hn, hv) in parsed.headers {
+        let kl = hn.as_str();
+        if matches!(kl, "content-length" | "transfer-encoding" | "connection") {
+            continue;
         }
+        builder = builder.header(hn, hv);
     }
-    if !body.is_empty() {
-        builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
+    if !parsed.body.is_empty() {
+        builder = builder.header(hyper::header::CONTENT_LENGTH, parsed.body.len().to_string());
     }
     let req = builder
-        .body(bytes_to_hudsucker_body(body.clone()))
-        .ok()?;
-    Some((req, body))
+        .body(bytes_to_hudsucker_body(parsed.body.clone()))
+        .map_err(|e| format!("failed to build request: {e}"))?;
+    Ok((req, parsed.body))
 }
 
-/// Parses an edited raw HTTP response, sanitizing hop-by-hop headers and recalculating `Content-Length`.
+/// Strictly parses an edited raw HTTP response, sanitizing hop-by-hop headers and recalculating `Content-Length`.
 pub fn parse_edited_response(
     raw: &[u8],
-    version: Version,
-) -> Option<(Response<hudsucker::Body>, Vec<u8>)> {
+    default_version: Version,
+) -> Result<(Response<hudsucker::Body>, Vec<u8>), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -556,37 +738,62 @@ pub fn parse_edited_response(
             raw.windows(2)
                 .position(|w| w == b"\n\n")
                 .map(|p| (p, p + 2))
-        })?;
-    let head = std::str::from_utf8(&raw[..split.0]).ok()?;
+        })
+        .ok_or_else(|| "missing HTTP response header/body separator".to_owned())?;
+    let head = std::str::from_utf8(&raw[..split.0])
+        .map_err(|_| "non-UTF-8 response headers".to_owned())?;
     let body = raw[split.1..].to_vec();
 
-    let mut lines = head.lines();
-    let start = lines.next()?;
-    let code: u16 = start.split_whitespace().nth(1)?.parse().ok()?;
-    let status = StatusCode::from_u16(code).ok()?;
+    let mut lines = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let start = lines
+        .next()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| "empty HTTP status line".to_owned())?;
+    let mut status_parts = start.splitn(3, ' ');
+    let ver_str = status_parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_owned())?;
+    let version = match ver_str {
+        "HTTP/1.0" => Version::HTTP_10,
+        "HTTP/1.1" => Version::HTTP_11,
+        "HTTP/2" | "HTTP/2.0" => Version::HTTP_2,
+        _ => default_version,
+    };
+    let code_str = status_parts
+        .next()
+        .ok_or_else(|| "missing HTTP status code".to_owned())?;
+    let code: u16 = code_str
+        .parse()
+        .map_err(|_| format!("invalid status code: {code_str}"))?;
+    let status =
+        StatusCode::from_u16(code).map_err(|_| format!("out-of-range status code: {code}"))?;
 
     let mut builder = Response::builder().status(status).version(version);
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if matches!(
-                kl.as_str(),
-                "content-length" | "transfer-encoding" | "connection"
-            ) {
-                continue;
-            }
-            builder = builder.header(k.trim(), v.trim());
+        if line.is_empty() {
+            continue;
         }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(format!("malformed response header line: {line}"));
+        };
+        let hn = hyper::header::HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| format!("invalid header name '{k}': {e}"))?;
+        let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
+            .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
+        if matches!(hn.as_str(), "content-length" | "transfer-encoding" | "connection") {
+            continue;
+        }
+        builder = builder.header(hn, hv);
     }
     builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
     let resp = builder
         .body(bytes_to_hudsucker_body(body.clone()))
-        .ok()?;
-    Some((resp, body))
+        .map_err(|e| format!("failed to build response: {e}"))?;
+    Ok((resp, body))
 }
 
 /// Decision returned from the `Intercept` UI/API for a paused message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterceptDecision {
     Forward { modified_raw: Option<Vec<u8>> },
     Drop,
@@ -611,6 +818,9 @@ struct PendingEntry {
 pub struct InterceptState {
     pub intercept_requests: Arc<RwLock<bool>>,
     pub intercept_responses: Arc<RwLock<bool>>,
+    pub max_pending: Arc<RwLock<usize>>,
+    pub timeout_secs: Arc<RwLock<u64>>,
+    pub overflow_action: Arc<RwLock<String>>,
     pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
 }
 
@@ -619,6 +829,9 @@ impl Default for InterceptState {
         Self {
             intercept_requests: Arc::new(RwLock::new(false)),
             intercept_responses: Arc::new(RwLock::new(false)),
+            max_pending: Arc::new(RwLock::new(INTERCEPT_QUEUE_CAP)),
+            timeout_secs: Arc::new(RwLock::new(INTERCEPT_TIMEOUT.as_secs())),
+            overflow_action: Arc::new(RwLock::new("drop".to_owned())),
             pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -650,22 +863,31 @@ impl InterceptState {
         }
     }
 
-    /// Enqueues an item up to `INTERCEPT_QUEUE_CAP`; defaults to `Forward` on queue full or `60 s` timeout.
-    pub async fn pause_and_wait(&self, info: PendingInterceptInfo) -> InterceptDecision {
+    /// Enqueues an item up to `max_pending`; never silently auto-forwards on timeout or overflow.
+    pub async fn pause_and_wait(
+        &self,
+        info: PendingInterceptInfo,
+    ) -> Result<InterceptDecision, &'static str> {
+        let cap = (*self.max_pending.read().await).clamp(1, 1024);
+        let timeout = Duration::from_secs((*self.timeout_secs.read().await).clamp(1, 3600));
         let (tx, rx) = oneshot::channel();
         let id = info.id.clone();
         {
             let mut map = self.pending.lock().await;
-            if map.len() >= INTERCEPT_QUEUE_CAP {
-                return InterceptDecision::Forward { modified_raw: None };
+            if map.len() >= cap {
+                return Err("intercept queue full");
             }
             map.insert(id.clone(), PendingEntry { info, tx });
         }
-        match tokio::time::timeout(INTERCEPT_TIMEOUT, rx).await {
-            Ok(Ok(dec)) => dec,
-            _ => {
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(dec)) => Ok(dec),
+            Ok(Err(_)) => {
                 self.pending.lock().await.remove(&id);
-                InterceptDecision::Forward { modified_raw: None }
+                Err("intercept channel closed")
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err("intercept decision timed out")
             }
         }
     }
@@ -813,5 +1035,92 @@ mod tests {
         assert!(
             apply_body_rules(&mut headers, &input, &rules, MatchReplaceTarget::RespBody).is_none()
         );
+    }
+
+    #[test]
+    fn strict_http_parser_rejects_malformed_lines_and_preserves_duplicates() {
+        assert!(parse_raw_http_request(b"GET\r\nHost: a\r\n\r\n", true).is_err());
+        assert!(parse_raw_http_request(b"GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n", true).is_err());
+        let parsed = parse_raw_http_request(
+            b"POST /x HTTP/1.1\r\nX-Dup: one\r\nX-Dup: two\r\n\r\nbody",
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.headers.len(), 2);
+        assert_eq!(parsed.body, b"body");
+    }
+
+    #[test]
+    fn match_replace_preserves_binary_bytes_and_duplicate_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-dup", "keep1".parse().unwrap());
+        headers.append("x-dup", "keep2".parse().unwrap());
+        headers.insert("x-target", "old_val".parse().unwrap());
+
+        let hdr_rules = vec![MatchReplaceRule {
+            id: 1,
+            priority: 1,
+            target: MatchReplaceTarget::ReqHeader,
+            pattern: "old_val".to_owned(),
+            replacement: "new_val".to_owned(),
+            is_regex: false,
+            enabled: true,
+        }];
+        apply_header_rules(&mut headers, &hdr_rules, MatchReplaceTarget::ReqHeader);
+        let dups: Vec<&str> = headers
+            .get_all("x-dup")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(dups, vec!["keep1", "keep2"]);
+        assert_eq!(headers.get("x-target").unwrap(), "new_val");
+
+        let mut body_hdrs = HeaderMap::new();
+        let bin_body = b"\xff\xfe\x00token=old\x80\x81";
+        let body_rules = vec![MatchReplaceRule {
+            id: 2,
+            priority: 1,
+            target: MatchReplaceTarget::RespBody,
+            pattern: "token=old".to_owned(),
+            replacement: "token=new".to_owned(),
+            is_regex: false,
+            enabled: true,
+        }];
+        let rewritten =
+            apply_body_rules(&mut body_hdrs, bin_body, &body_rules, MatchReplaceTarget::RespBody)
+                .unwrap();
+        assert_eq!(rewritten, b"\xff\xfe\x00token=new\x80\x81");
+    }
+
+    #[tokio::test]
+    async fn intercept_never_auto_forwards_on_overflow_or_timeout() {
+        let st = InterceptState::default();
+        *st.max_pending.write().await = 1;
+        *st.timeout_secs.write().await = 1;
+
+        let st_bg = st.clone();
+        let h1 = tokio::spawn(async move {
+            st_bg
+                .pause_and_wait(PendingInterceptInfo {
+                    id: "1".to_owned(),
+                    kind: "request".to_owned(),
+                    method: "GET".to_owned(),
+                    url: "http://a".to_owned(),
+                    raw_b64: String::new(),
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let overflow = st
+            .pause_and_wait(PendingInterceptInfo {
+                id: "2".to_owned(),
+                kind: "request".to_owned(),
+                method: "GET".to_owned(),
+                url: "http://b".to_owned(),
+                raw_b64: String::new(),
+            })
+            .await;
+        assert_eq!(overflow, Err("intercept queue full"));
+        assert_eq!(h1.await.unwrap(), Err("intercept decision timed out"));
     }
 }

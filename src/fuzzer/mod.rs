@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hudsucker::rustls::crypto::aws_lc_rs;
-use hyper::{Method, Request, Uri};
+use hyper::{Request, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::proxy::handler::build_tls_client_config;
+use crate::proxy::handler::{build_tls_client_config, parse_raw_http_request, PolicyResolver};
 use crate::storage::{configure_connection, FuzzAttemptRecord, FuzzRunStatus, StorageEngine};
 
 /// Maximum idle connections per host in the fuzzer client pool.
@@ -267,7 +267,7 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
     rebuilt
 }
 
-type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector<PolicyResolver>>, Full<Bytes>>;
 
 /// Shared HTTP/1.1 + HTTP/2 client pool bypassing the MITM proxy listener.
 #[derive(Clone)]
@@ -277,14 +277,22 @@ pub struct ReplayClient {
 
 impl ReplayClient {
     pub fn new(insecure: bool) -> Self {
+        Self::new_with_policy(insecure, true)
+    }
+
+    pub fn new_with_policy(insecure: bool, allow_private_and_loopback: bool) -> Self {
         let _ = aws_lc_rs::default_provider().install_default();
         let tls_cfg = build_tls_client_config(insecure);
+        let mut http_conn = HttpConnector::new_with_resolver(PolicyResolver {
+            allow_private_and_loopback,
+        });
+        http_conn.enforce_http(false);
         let https = HttpsConnectorBuilder::new()
             .with_tls_config(tls_cfg)
             .https_or_http()
             .enable_http1()
             .enable_http2()
-            .build();
+            .wrap_connector(http_conn);
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(FUZZER_POOL_MAX_IDLE_PER_HOST)
             .http2_initial_stream_window_size(FUZZER_H2_STREAM_WINDOW)
@@ -300,7 +308,7 @@ impl ReplayClient {
             .await
     }
 
-    /// Parses raw HTTP wire bytes and sends them with an explicit total deadline and response cap.
+    /// Strictly parses raw HTTP wire bytes and sends them with an explicit total deadline and response cap.
     pub async fn send_raw_capped(
         &self,
         target_url: &str,
@@ -308,45 +316,32 @@ impl ReplayClient {
         max_resp_bytes: usize,
         timeout: Duration,
     ) -> Result<ReplayResponse, String> {
-        let (head_bytes, body_bytes) = if let Some(p) = find_bytes(raw_request, b"\r\n\r\n") {
-            (&raw_request[..p], &raw_request[p + 4..])
-        } else if let Some(p) = find_bytes(raw_request, b"\n\n") {
-            (&raw_request[..p], &raw_request[p + 2..])
-        } else {
-            (raw_request, b"".as_slice())
-        };
-
-        let head = std::str::from_utf8(head_bytes).map_err(|_| "non-UTF-8 headers".to_owned())?;
-        let mut lines = head.lines();
-        let first = lines.next().ok_or_else(|| "empty request".to_owned())?;
-        let mut parts = first.split_whitespace();
-        let method_str = parts.next().unwrap_or("GET");
-        let path_part = parts.next().unwrap_or("/");
-        let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| e.to_string())?;
+        let parsed = parse_raw_http_request(raw_request, false)?;
 
         let base: Uri = target_url
             .parse()
             .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
-        let uri_str = if path_part.starts_with("http://") || path_part.starts_with("https://") {
-            path_part.to_owned()
-        } else {
-            let scheme = base.scheme_str().unwrap_or("http");
-            let auth = base.authority().map(|a| a.as_str()).unwrap_or("127.0.0.1");
-            format!("{scheme}://{auth}{path_part}")
-        };
+        let uri_str =
+            if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+                parsed.target.clone()
+            } else {
+                let scheme = base.scheme_str().unwrap_or("http");
+                let auth = base.authority().map(|a| a.as_str()).unwrap_or("127.0.0.1");
+                format!("{scheme}://{auth}{}", parsed.target)
+            };
 
-        let mut builder = Request::builder().method(method).uri(uri_str);
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let k = k.trim();
-                if !k.eq_ignore_ascii_case("content-length") {
-                    builder = builder.header(k, v.trim());
-                }
+        let mut builder = Request::builder().method(parsed.method).uri(uri_str);
+        if let Some(ver) = parsed.version {
+            builder = builder.version(ver);
+        }
+        for (hn, hv) in parsed.headers {
+            if hn.as_str() != "content-length" {
+                builder = builder.header(hn, hv);
             }
         }
 
         let req = builder
-            .body(Full::new(Bytes::from(body_bytes.to_vec())))
+            .body(Full::new(Bytes::from(parsed.body)))
             .map_err(|e| e.to_string())?;
 
         let start = Instant::now();
@@ -392,7 +387,9 @@ pub struct FuzzJobSpec {
     pub mode: AttackMode,
     pub wordlists: Vec<Vec<String>>,
     pub concurrency: usize,
+    pub rate_limit_rps: Option<u32>,
     pub cancel_rx: watch::Receiver<bool>,
+    pub pause_rx: watch::Receiver<bool>,
 }
 
 /// Executes memory-bounded streaming fuzz runs via `JoinSet` + `PayloadIter`.
@@ -476,6 +473,27 @@ impl FuzzerEngine {
 
         loop {
             while !cancelled && join_set.len() < max_in_flight {
+                while *spec.pause_rx.borrow() && !cancelled {
+                    tokio::select! {
+                        _ = spec.pause_rx.changed() => {}
+                        _ = spec.cancel_rx.changed() => {
+                            cancelled = true;
+                        }
+                    }
+                }
+                if cancelled {
+                    break;
+                }
+                if let Some(rps) = spec.rate_limit_rps.filter(|&r| r > 0) {
+                    let delay = Duration::from_secs_f64(1.0 / rps as f64);
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = spec.cancel_rx.changed() => {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                }
                 let Some(payload_vec) = iter.next() else {
                     break;
                 };

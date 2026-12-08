@@ -78,6 +78,7 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
         insecure: false,
         global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
         fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_pauses: Arc::new(Mutex::new(HashMap::new())),
         fuzz_tracker: FuzzTaskTracker::default(),
         ws_tx,
     });
@@ -536,4 +537,371 @@ async fn graceful_shutdown_drains_active_proxy_captures() {
         })
         .unwrap();
     assert_eq!(complete_count, 10);
+}
+
+#[tokio::test]
+async fn unedited_intercept_preserves_duplicate_headers_verbatim() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_router = Router::new().route(
+        "/dup",
+        get(|headers: axum::http::HeaderMap| async move {
+            let dups: Vec<String> = headers
+                .get_all("x-dup")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                .collect();
+            dups.join(",")
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "dup-test".to_owned(),
+        },
+        storage,
+        ws_tx,
+    );
+    *handler.intercept.intercept_requests.write().await = true;
+    let server_handler = handler.clone();
+    tokio::spawn(async move {
+        let _ = start_proxy_server(proxy_addr, ca, server_handler).await;
+    });
+
+    let req_fut = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "GET http://{upstream_addr}/dup HTTP/1.1\r\nHost: {upstream_addr}\r\nX-Dup: one\r\nX-Dup: two\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let pending_id = loop {
+        let list = handler.intercept.list_pending().await;
+        if let Some(first) = list.first() {
+            break first.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert!(
+        handler
+            .intercept
+            .resolve(&pending_id, InterceptDecision::Forward { modified_raw: None })
+            .await
+    );
+    let resp = req_fut.await.unwrap();
+    assert!(
+        resp.contains("one,two"),
+        "expected duplicate headers preserved verbatim, got: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn failed_upstream_connect_records_failed_capture_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let closed_port = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "fail-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx,
+    );
+    tokio::spawn(async move {
+        let _ = start_proxy_server(proxy_addr, ca, handler).await;
+    });
+
+    let _resp = send_proxy_http(proxy_addr, &format!("http://{closed_port}/unreachable")).await;
+    storage.ingest().flush().await.unwrap();
+
+    let (state, err_txt): (String, Option<String>) = storage
+        .with_reader(0, |c| {
+            c.query_row(
+                "SELECT capture_state, error_text FROM requests ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert!(err_txt.is_some());
+}
+
+#[tokio::test]
+async fn api_history_newest_first_search_delete_and_replay_scope() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_router = Router::new().route("/ok", get(|| async { "scope_ok" }));
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (auth, code) = AuthState::init(dir.path(), 8081).unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let now = pushup::storage::gc::current_time_ms();
+    assert!(storage.ingest().try_send_capture(
+        pushup::storage::CaptureRecord {
+            ts_ms: now,
+            protocol: "HTTP/1.1".into(),
+            host: "first.example".into(),
+            method: "GET".into(),
+            path: "/first?q=100%".into(),
+            status: Some(200),
+            latency_ms: 5,
+            req_headers_json: "{}".into(),
+            resp_headers_json: Some("{}".into()),
+            req_blob_hash: None,
+            resp_blob_hash: None,
+            req_size_bytes: 0,
+            resp_size_bytes: 0,
+            is_truncated: false,
+            capture_state: pushup::storage::CaptureState::Complete,
+            error_text: None,
+        },
+        None,
+        None,
+        None,
+        None,
+        512,
+    ));
+    assert!(storage.ingest().try_send_capture(
+        pushup::storage::CaptureRecord {
+            ts_ms: now + 1,
+            protocol: "HTTP/1.1".into(),
+            host: "second.example".into(),
+            method: "GET".into(),
+            path: "/second".into(),
+            status: Some(200),
+            latency_ms: 5,
+            req_headers_json: "{}".into(),
+            resp_headers_json: Some("{}".into()),
+            req_blob_hash: None,
+            resp_blob_hash: None,
+            req_size_bytes: 0,
+            resp_size_bytes: 0,
+            is_truncated: false,
+            capture_state: pushup::storage::CaptureState::Complete,
+            error_text: None,
+        },
+        None,
+        None,
+        None,
+        None,
+        512,
+    ));
+    storage.ingest().flush().await.unwrap();
+
+    let (ws_tx, _) = broadcast::channel(16);
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: 0,
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "api-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx.clone(),
+    );
+    *handler.scope_rules.write().await = vec![pushup::storage::ScopeRule {
+        id: 1,
+        pattern: "allowed.example".into(),
+        is_regex: false,
+        include: true,
+        enabled: true,
+    }];
+
+    let app = build_router(AppState {
+        auth,
+        storage,
+        proxy_handler: handler,
+        replay_client: ReplayClient::new(false),
+        insecure: false,
+        global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
+        fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_pauses: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_tracker: FuzzTaskTracker::default(),
+        ws_tx,
+    });
+
+    // Exchange bootstrap code for session cookie + CSRF token
+    let sess_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_res.status(), StatusCode::OK);
+    let cookie_kv = sess_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let sess_json: serde_json::Value =
+        serde_json::from_slice(&sess_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let csrf = sess_json["csrf_token"].as_str().unwrap().to_owned();
+
+    // Newest-first ordering
+    let hist_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/history")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_res.status(), StatusCode::OK);
+    let body_bytes = hist_res.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let items = json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["host"], "second.example");
+    assert_eq!(items[1]["host"], "first.example");
+    let del_id = items[0]["id"].as_i64().unwrap();
+
+    // Literal search matches '100%' without FTS syntax error
+    let lit_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/history?search_mode=literal&q=100%25")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lit_res.status(), StatusCode::OK);
+    let lit_json: serde_json::Value =
+        serde_json::from_slice(&lit_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(lit_json["items"].as_array().unwrap().len(), 1);
+
+    // Invalid FTS5 query returns 400 Bad Request
+    let fts_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/history?search_mode=fts&q=%22unclosed")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fts_err.status(), StatusCode::BAD_REQUEST);
+
+    // Delete single history item
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::DELETE)
+                .uri(format!("/api/history/{del_id}"))
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+    // Replay scope enforcement: out of scope -> 403, allow_out_of_scope: true -> 200
+    let raw_req = format!("GET /ok HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+    let raw_b64 = pushup::daemon::auth::b64_encode(raw_req.as_bytes());
+    let blocked_replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/replay")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_url": format!("http://{upstream_addr}"),
+                        "raw_request_b64": raw_b64,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_replay.status(), StatusCode::FORBIDDEN);
+
+    let allowed_replay = app
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/replay")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_url": format!("http://{upstream_addr}"),
+                        "raw_request_b64": raw_b64,
+                        "allow_out_of_scope": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_replay.status(), StatusCode::OK);
 }

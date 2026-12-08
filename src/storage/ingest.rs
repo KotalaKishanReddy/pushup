@@ -111,6 +111,41 @@ impl IngestHandle {
         }
     }
 
+    /// Async backpressure-aware submission for durable capture mode.
+    pub async fn send_capture_async(
+        &self,
+        record: CaptureRecord,
+        req_mime: Option<String>,
+        req_encoding: Option<String>,
+        resp_mime: Option<String>,
+        resp_encoding: Option<String>,
+        approx_bytes: usize,
+    ) -> bool {
+        self.metrics
+            .queued_bytes
+            .fetch_add(approx_bytes as u64, Ordering::Relaxed);
+        if self
+            .tx
+            .send(WriteCmd::Capture {
+                record: Box::new(record),
+                req_mime,
+                req_encoding,
+                resp_mime,
+                resp_encoding,
+                approx_bytes,
+            })
+            .await
+            .is_err()
+        {
+            self.metrics
+                .queued_bytes
+                .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
+            self.metrics.ingest_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     /// Async backpressure-aware submission for fuzzer attempt batches that awaits durable SQLite commit.
     pub async fn send_fuzz_batch_ack(&self, batch: Vec<FuzzAttemptRecord>) -> Result<usize, String> {
         if batch.is_empty() {
@@ -390,8 +425,9 @@ fn flush_batch(
                 match tx.execute(
                     "INSERT INTO requests (
                         ts_ms, protocol, host, method, path, status, latency_ms,
-                        req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, capture_state
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash,
+                        is_truncated, capture_state, error_text
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         record.ts_ms,
                         record.protocol,
@@ -406,6 +442,7 @@ fn flush_batch(
                         record.resp_blob_hash,
                         record.is_truncated as i64,
                         record.capture_state.as_str(),
+                        record.error_text,
                     ],
                 ) {
                     Ok(_) => {
@@ -437,6 +474,7 @@ fn flush_batch(
                             latency_ms: record.latency_ms,
                             is_truncated: record.is_truncated,
                             capture_state: record.capture_state,
+                            error_text: record.error_text,
                             tags_json: "[]".to_owned(),
                         });
                     }

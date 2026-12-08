@@ -33,6 +33,7 @@ async fn end_to_end_fts5_search_and_parquet_export() {
             resp_size_bytes: body.len(),
             is_truncated: false,
             capture_state: CaptureState::Complete,
+            error_text: None,
         },
         Some("application/json".to_owned()),
         None,
@@ -66,6 +67,7 @@ async fn end_to_end_fts5_search_and_parquet_export() {
         &ExportConfig {
             source: ExportSource::All,
             body_mode: BodyMode::Preview,
+            redact_headers: vec![],
         },
     )
     .unwrap();
@@ -277,7 +279,7 @@ async fn migration_v1_to_v2_backfills_truncated_capture_state() {
             Ok((ver, state))
         })
         .unwrap();
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
     assert_eq!(state, "truncated");
 }
 
@@ -309,7 +311,7 @@ async fn migration_v2_to_v3_allows_completed_with_errors_preserving_fk() {
     let ver: i64 = engine
         .with_reader(0, |c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
         .unwrap();
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 
     let fuzzer = pushup::fuzzer::FuzzerEngine::new(
         std::sync::Arc::new(engine),
@@ -358,4 +360,96 @@ async fn gc_preserves_blob_refreshed_within_grace_window() {
     let stats = engine.run_gc(now).unwrap();
     assert_eq!(stats.cas_files_removed, 0);
     assert!(path.exists());
+}
+
+#[tokio::test]
+async fn parquet_export_redacts_headers_and_writes_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let now = pushup::storage::gc::current_time_ms();
+    assert!(engine.ingest().try_send_capture(
+        CaptureRecord {
+            ts_ms: now,
+            protocol: "HTTP/1.1".to_owned(),
+            host: "example.com".to_owned(),
+            method: "GET".to_owned(),
+            path: "/secret".to_owned(),
+            status: Some(200),
+            latency_ms: 4,
+            req_headers_json: r#"[["authorization","Bearer secret123"],["x-ok","keep"]]"#.to_owned(),
+            resp_headers_json: Some(r#"[["set-cookie","sid=abc"]]"#.to_owned()),
+            req_blob_hash: None,
+            resp_blob_hash: None,
+            req_size_bytes: 0,
+            resp_size_bytes: 0,
+            is_truncated: false,
+            capture_state: CaptureState::Complete,
+            error_text: None,
+        },
+        None,
+        None,
+        None,
+        None,
+        512,
+    ));
+    engine.ingest().flush().await.unwrap();
+
+    let out = dir.path().join("redacted.parquet");
+    let cfg = ExportConfig {
+        source: ExportSource::Proxy,
+        body_mode: BodyMode::HashOnly,
+        redact_headers: vec!["authorization".to_owned(), "set-cookie".to_owned()],
+    };
+    let stats = ParquetExporter::export(&engine, &out, &cfg).unwrap();
+    assert_eq!(stats.rows_exported, 1);
+
+    let reader = SerializedFileReader::new(File::open(&out).unwrap()).unwrap();
+    let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
+    let row_str = format!("{row:?}");
+    assert!(!row_str.contains("secret123"));
+    assert!(!row_str.contains("sid=abc"));
+    assert!(row_str.contains("[REDACTED]"));
+    assert!(row_str.contains("keep"));
+
+    let manifest_path = dir.path().join("redacted.parquet.manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"], "2");
+    assert_eq!(manifest["rows_exported"], 1);
+    assert!(manifest["parquet_blake3"].as_str().unwrap().len() == 64);
+}
+
+#[tokio::test]
+async fn crash_recovery_marks_running_fuzz_runs_failed_and_cas_verify_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = {
+        let engine = StorageEngine::open(dir.path()).unwrap();
+        let (h, _) = engine.cas().store_bytes(b"verify_integrity").unwrap();
+        assert!(engine.cas().verify_blob(&h).unwrap());
+
+        let conn = rusqlite::Connection::open(engine.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO fuzz_runs (name, target_url, created_at_ms, status)
+             VALUES ('crashed', 'http://127.0.0.1', 1, 'running')",
+            [],
+        )
+        .unwrap();
+        h
+    };
+
+    // Corrupt blob and reopen storage
+    let blob_path = pushup::storage::cas::CasStore::open(dir.path())
+        .unwrap()
+        .blob_path(&hash)
+        .unwrap();
+    std::fs::write(&blob_path, b"corrupted").unwrap();
+
+    let reopened = StorageEngine::open(dir.path()).unwrap();
+    let status: String = reopened
+        .with_reader(0, |c| {
+            c.query_row("SELECT status FROM fuzz_runs WHERE name = 'crashed'", [], |r| r.get(0))
+        })
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert!(!reopened.cas().verify_blob(&hash).unwrap());
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pushup"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -51,6 +51,7 @@ tempfile = "3"
 regex = "1"
 getrandom = "0.3"
 dirs = "6"
+tower-service = "0.3"
 
 [dev-dependencies]
 criterion = "0.5"
