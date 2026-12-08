@@ -15,7 +15,7 @@ use pushup::proxy::{start_proxy_server, ProxyConfig, PushupHttpHandler};
 use pushup::storage::StorageEngine;
 
 #[derive(Parser)]
-#[command(name = "pushup", version = "1.0.1", about = "Low-memory Rust web/API security proxy & fuzzer")]
+#[command(name = "pushup", version = "1.0.2", about = "Low-memory Rust web/API security proxy & fuzzer")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -144,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let proxy_addr = SocketAddr::new(bind, proxy_port);
             let ui_addr = SocketAddr::new(bind, ui_port);
 
-            println!("pushup v1.0.1 started");
+            println!("pushup v1.0.2 started");
             println!("  Proxy:   http://{proxy_addr}");
             println!("  Root CA: {}", ca_crt.display());
             println!("  Web UI:  http://{ui_addr}/#bootstrap={bootstrap}");

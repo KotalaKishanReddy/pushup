@@ -439,6 +439,7 @@ mod tests {
                 req_size_bytes: 300_000,
                 resp_size_bytes: 300_000,
                 is_truncated: false,
+                capture_state: crate::storage::CaptureState::Complete,
             },
             None,
             None,

@@ -139,6 +139,39 @@ impl AuthState {
         }
     }
 
+    /// Validates `Host`, `Origin`, `Sec-Fetch-Site`, and `pushup_session` cookie, returning the session CSRF token.
+    pub async fn session_csrf(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        if !self.validate_host_and_origin(headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs != "same-origin" && sfs != "none" {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+
+        let cookie_hdr = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let session_id = cookie_hdr
+            .split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == SESSION_COOKIE_NAME)
+            .map(|(_, v)| v)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+
+        let mut sessions = self.sessions.lock().await;
+        match sessions.get(session_id) {
+            Some(entry) if Instant::now() <= entry.expires_at => Ok(entry.csrf_token.clone()),
+            Some(_) => {
+                sessions.remove(session_id);
+                Err(StatusCode::UNAUTHORIZED)
+            }
+            None => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+
     /// Authorizes an API request via Bearer token OR `pushup_session` cookie (+ `X-CSRF-Token` on mutations).
     pub async fn authorize(&self, method: &Method, headers: &HeaderMap) -> Result<(), StatusCode> {
         if !self.validate_host_and_origin(headers) {
@@ -157,27 +190,7 @@ impl AuthState {
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        let cookie_hdr = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let session_id = cookie_hdr
-            .split(';')
-            .filter_map(|p| p.trim().split_once('='))
-            .find(|(k, _)| *k == SESSION_COOKIE_NAME)
-            .map(|(_, v)| v)
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-
-        let mut sessions = self.sessions.lock().await;
-        let expected_csrf = match sessions.get(session_id) {
-            Some(entry) if Instant::now() <= entry.expires_at => entry.csrf_token.clone(),
-            Some(_) => {
-                sessions.remove(session_id);
-                return Err(StatusCode::UNAUTHORIZED);
-            }
-            None => return Err(StatusCode::UNAUTHORIZED),
-        };
-        drop(sessions);
+        let expected_csrf = self.session_csrf(headers).await?;
 
         let needs_csrf = matches!(
             *method,

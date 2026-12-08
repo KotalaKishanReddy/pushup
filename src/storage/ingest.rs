@@ -33,7 +33,10 @@ pub enum WriteCmd {
         resp_encoding: Option<String>,
         approx_bytes: usize,
     },
-    FuzzBatch(Vec<FuzzAttemptRecord>),
+    FuzzBatch {
+        attempts: Vec<FuzzAttemptRecord>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
     IndexBlobFts {
         blob_hash: String,
         body_text: String,
@@ -108,10 +111,10 @@ impl IngestHandle {
         }
     }
 
-    /// Async backpressure-aware submission for fuzzer attempt batches.
-    pub async fn send_fuzz_batch(&self, batch: Vec<FuzzAttemptRecord>) -> bool {
+    /// Async backpressure-aware submission for fuzzer attempt batches that awaits durable SQLite commit.
+    pub async fn send_fuzz_batch_ack(&self, batch: Vec<FuzzAttemptRecord>) -> Result<usize, String> {
         if batch.is_empty() {
-            return true;
+            return Ok(0);
         }
         for attempt in &batch {
             if let Some(hash) = &attempt.resp_blob_hash {
@@ -124,7 +127,15 @@ impl IngestHandle {
                 }
             }
         }
-        self.tx.send(WriteCmd::FuzzBatch(batch)).await.is_ok()
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::FuzzBatch {
+                attempts: batch,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "ingest channel closed".to_owned())?;
+        rx.await.map_err(|_| "writer dropped batch ack".to_owned())?
     }
 
     /// Persists the full `scope_rules` list via the single-writer actor.
@@ -235,6 +246,11 @@ pub fn spawn_ingest_actor(
                     None => break,
                 };
                 if matches!(first, WriteCmd::Shutdown) {
+                    fail_pending_waiters(&mut batch, &metrics_for_writer, "ingest actor shutting down");
+                    while let Ok(cmd) = rx.try_recv() {
+                        batch.push(cmd);
+                    }
+                    fail_pending_waiters(&mut batch, &metrics_for_writer, "ingest actor shutting down");
                     break;
                 }
                 batch.push(first);
@@ -248,12 +264,21 @@ pub fn spawn_ingest_actor(
                                 &fts_tx_for_writer,
                                 ws_tx.as_ref(),
                             );
+                            while let Ok(cmd) = rx.try_recv() {
+                                batch.push(cmd);
+                            }
+                            fail_pending_waiters(
+                                &mut batch,
+                                &metrics_for_writer,
+                                "ingest actor shutting down",
+                            );
                             return;
                         }
                         Ok(cmd) => {
                             let is_flush = matches!(
                                 cmd,
                                 WriteCmd::Flush(_)
+                                    | WriteCmd::FuzzBatch { .. }
                                     | WriteCmd::ReplaceScopeRules { .. }
                                     | WriteCmd::ReplaceMatchReplaceRules { .. }
                             );
@@ -296,6 +321,25 @@ fn subtract_queued_bytes(batch: &[WriteCmd], metrics: &IngestMetrics) {
     }
 }
 
+fn fail_pending_waiters(batch: &mut Vec<WriteCmd>, metrics: &IngestMetrics, msg: &str) {
+    subtract_queued_bytes(batch, metrics);
+    for cmd in batch.drain(..) {
+        match cmd {
+            WriteCmd::Flush(w) => {
+                let _ = w.send(Err(msg.to_owned()));
+            }
+            WriteCmd::FuzzBatch { reply, .. } => {
+                let _ = reply.send(Err(msg.to_owned()));
+            }
+            WriteCmd::ReplaceScopeRules { reply, .. }
+            | WriteCmd::ReplaceMatchReplaceRules { reply, .. } => {
+                let _ = reply.send(Err(msg.to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn flush_batch(
     conn: &Connection,
     batch: &mut Vec<WriteCmd>,
@@ -308,8 +352,10 @@ fn flush_batch(
     }
 
     type RuleWaiter = (oneshot::Sender<Result<(), String>>, Result<(), String>);
+    type FuzzWaiter = (oneshot::Sender<Result<usize, String>>, Result<usize, String>);
     let mut flush_waiters: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut rule_waiters: Vec<RuleWaiter> = Vec::new();
+    let mut fuzz_waiters: Vec<FuzzWaiter> = Vec::new();
     let mut pending_ws_events: Vec<CaptureSummary> = Vec::new();
     let mut pending_fts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut batch_write_error: Option<String> = None;
@@ -317,21 +363,8 @@ fn flush_batch(
     let mut tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(e) => {
-            subtract_queued_bytes(batch, metrics);
             metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
-            let msg = e.to_string();
-            for cmd in batch.drain(..) {
-                match cmd {
-                    WriteCmd::Flush(w) => {
-                        let _ = w.send(Err(msg.clone()));
-                    }
-                    WriteCmd::ReplaceScopeRules { reply, .. }
-                    | WriteCmd::ReplaceMatchReplaceRules { reply, .. } => {
-                        let _ = reply.send(Err(msg.clone()));
-                    }
-                    _ => {}
-                }
-            }
+            fail_pending_waiters(batch, metrics, &e.to_string());
             return;
         }
     };
@@ -352,8 +385,8 @@ fn flush_batch(
                 match tx.execute(
                     "INSERT INTO requests (
                         ts_ms, protocol, host, method, path, status, latency_ms,
-                        req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, capture_state
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         record.ts_ms,
                         record.protocol,
@@ -367,6 +400,7 @@ fn flush_batch(
                         record.req_blob_hash,
                         record.resp_blob_hash,
                         record.is_truncated as i64,
+                        record.capture_state.as_str(),
                     ],
                 ) {
                     Ok(_) => {
@@ -397,6 +431,7 @@ fn flush_batch(
                             status: record.status,
                             latency_ms: record.latency_ms,
                             is_truncated: record.is_truncated,
+                            capture_state: record.capture_state,
                             tags_json: "[]".to_owned(),
                         });
                     }
@@ -416,9 +451,11 @@ fn flush_batch(
                     }
                 }
             }
-            WriteCmd::FuzzBatch(attempts) => {
+            WriteCmd::FuzzBatch { attempts, reply } => {
+                let mut inserted = 0usize;
+                let mut batch_err: Option<String> = None;
                 for a in attempts {
-                    if let Err(e) = tx.execute(
+                    match tx.execute(
                         "INSERT INTO fuzz_attempts (
                             run_id, ts_ms, payload_json, status, resp_len, latency_ms, resp_blob_hash, error_text
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -433,13 +470,23 @@ fn flush_batch(
                             a.error_text,
                         ],
                     ) {
-                        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
-                        batch_write_error.get_or_insert_with(|| e.to_string());
+                        Ok(n) => inserted += n,
+                        Err(e) => {
+                            metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                            let msg = e.to_string();
+                            batch_write_error.get_or_insert_with(|| msg.clone());
+                            batch_err.get_or_insert(msg);
+                        }
                     }
                     if let Some(hash) = a.resp_blob_hash {
                         register_blob(&tx, &hash, a.resp_len, a.ts_ms);
                     }
                 }
+                let res = match batch_err {
+                    Some(err) => Err(err),
+                    None => Ok(inserted),
+                };
+                fuzz_waiters.push((reply, res));
             }
             WriteCmd::IndexBlobFts {
                 blob_hash,
@@ -533,6 +580,9 @@ fn flush_batch(
             for (reply, res) in rule_waiters {
                 let _ = reply.send(res);
             }
+            for (reply, res) in fuzz_waiters {
+                let _ = reply.send(res);
+            }
             for w in flush_waiters {
                 let _ = w.send(match &batch_write_error {
                     Some(err) => Err(err.clone()),
@@ -544,6 +594,9 @@ fn flush_batch(
             metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
             let msg = e.to_string();
             for (reply, _) in rule_waiters {
+                let _ = reply.send(Err(msg.clone()));
+            }
+            for (reply, _) in fuzz_waiters {
                 let _ = reply.send(Err(msg.clone()));
             }
             for w in flush_waiters {

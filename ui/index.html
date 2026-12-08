@@ -8,7 +8,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">pushup <span class="badge">v1.0.1</span></div>
+    <div class="brand">pushup <span class="badge">v1.0.2</span></div>
     <nav class="tabs" id="nav-tabs">
       <button data-tab="proxy" class="active">Proxy</button>
       <button data-tab="intercept">Intercept</button>
@@ -43,10 +43,13 @@
         <input type="text" id="history-q" placeholder="FTS5 search (requests + blobs)...">
         <input type="text" id="history-host" placeholder="Filter host">
         <button id="btn-history-search">Search</button>
+        <button id="btn-history-prev" disabled>Prev</button>
+        <span id="history-page-info">Page 1</span>
+        <button id="btn-history-next" disabled>Next</button>
       </div>
       <div class="split">
         <table id="history-table">
-          <thead><tr><th>ID</th><th>Method</th><th>Host</th><th>Path</th><th>Status</th><th>ms</th></tr></thead>
+          <thead><tr><th>ID</th><th>Method</th><th>Host</th><th>Path</th><th>Status</th><th>ms</th><th>State</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="detail">

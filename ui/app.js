@@ -1,5 +1,9 @@
 let csrfToken = '';
 let activeFuzzRunId = null;
+const MAX_DOM_HISTORY_ROWS = 500;
+let cursorStack = [0];
+let currentCursor = 0;
+let nextCursor = null;
 
 function b64EncodeUtf8(str) {
   const bytes = new TextEncoder().encode(str);
@@ -38,6 +42,15 @@ async function bootstrapAuth() {
       const data = await res.json();
       csrfToken = data.csrf_token || '';
     }
+  } else {
+    const res = await fetch('/api/auth/session');
+    if (res.ok) {
+      const data = await res.json();
+      csrfToken = data.csrf_token || '';
+    } else if (res.status === 401) {
+      document.getElementById('metrics-bar').textContent =
+        'Session expired — re-open printed bootstrap URL';
+    }
   }
 }
 
@@ -67,6 +80,7 @@ function createHistoryRow(item) {
     item.path,
     item.status ?? '-',
     item.latency_ms,
+    item.capture_state || 'complete',
   ];
   for (const val of fields) {
     const td = document.createElement('td');
@@ -77,17 +91,37 @@ function createHistoryRow(item) {
   return tr;
 }
 
-async function loadHistory() {
+function updatePaginationControls() {
+  document.getElementById('btn-history-prev').disabled = cursorStack.length <= 1;
+  document.getElementById('btn-history-next').disabled = nextCursor === null;
+  document.getElementById('history-page-info').textContent = `Page ${cursorStack.length}`;
+}
+
+async function loadHistory(cursor = 0) {
+  currentCursor = cursor;
   const q = encodeURIComponent(document.getElementById('history-q').value || '');
   const host = encodeURIComponent(document.getElementById('history-host').value || '');
-  const res = await apiFetch(`/api/history?limit=50&cursor=0&host=${host}&q=${q}`);
+  const res = await apiFetch(`/api/history?limit=50&cursor=${cursor}&host=${host}&q=${q}`);
   if (!res.ok) return;
   const data = await res.json();
+  const items = data.items || [];
+  nextCursor = items.length === 50 ? (data.next_cursor ?? null) : null;
   const tbody = document.querySelector('#history-table tbody');
   tbody.replaceChildren();
-  for (const item of data.items || []) {
-    tbody.appendChild(createHistoryRow(item));
+  if (items.length === 0) {
+    const tr = document.createElement('tr');
+    tr.dataset.empty = '1';
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = 'No matching records';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  } else {
+    for (const item of items) {
+      tbody.appendChild(createHistoryRow(item));
+    }
   }
+  updatePaginationControls();
 }
 
 async function loadHistoryDetail(id) {
@@ -182,12 +216,18 @@ async function connectWebSocket() {
     }
     if (msg.type === 'history_item') {
       const d = msg.data;
-      if (!d) return;
+      if (!d || currentCursor !== 0) return;
       const q = document.getElementById('history-q').value || '';
       const host = document.getElementById('history-host').value || '';
       if (!q && (!host || (d.host && d.host.includes(host)))) {
         const tbody = document.querySelector('#history-table tbody');
+        if (tbody.firstElementChild && tbody.firstElementChild.dataset.empty === '1') {
+          tbody.replaceChildren();
+        }
         tbody.appendChild(createHistoryRow(d));
+        while (tbody.rows.length > MAX_DOM_HISTORY_ROWS) {
+          tbody.deleteRow(0);
+        }
       }
     } else if (msg.type === 'intercept_pending') {
       loadIntercept();
@@ -208,7 +248,22 @@ async function connectWebSocket() {
   };
 }
 
-document.getElementById('btn-history-search').addEventListener('click', loadHistory);
+document.getElementById('btn-history-search').addEventListener('click', () => {
+  cursorStack = [0];
+  loadHistory(0);
+});
+
+document.getElementById('btn-history-prev').addEventListener('click', () => {
+  if (cursorStack.length <= 1) return;
+  cursorStack.pop();
+  loadHistory(cursorStack[cursorStack.length - 1]);
+});
+
+document.getElementById('btn-history-next').addEventListener('click', () => {
+  if (nextCursor === null) return;
+  cursorStack.push(nextCursor);
+  loadHistory(nextCursor);
+});
 
 document.getElementById('btn-replay-send').addEventListener('click', async () => {
   const raw = document.getElementById('replay-raw').value;

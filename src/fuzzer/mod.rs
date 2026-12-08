@@ -468,6 +468,7 @@ impl FuzzerEngine {
         let mut batch: Vec<FuzzAttemptRecord> = Vec::with_capacity(500);
         let mut batch_bytes = 0usize;
         let mut completed = 0usize;
+        let mut persisted = 0usize;
         let mut cancelled = *spec.cancel_rx.borrow();
         let mut persist_failed = false;
 
@@ -548,10 +549,18 @@ impl FuzzerEngine {
                         if batch.len() >= 500 || batch_bytes >= FUZZER_BATCH_MAX_BYTES {
                             let to_send = std::mem::take(&mut batch);
                             batch_bytes = 0;
-                            if !self.storage.ingest().send_fuzz_batch(to_send).await {
-                                persist_failed = true;
+                            let ingest = self.storage.ingest().clone();
+                            tokio::select! {
+                                res = ingest.send_fuzz_batch_ack(to_send) => match res {
+                                    Ok(n) => persisted += n,
+                                    Err(_) => persist_failed = true,
+                                },
+                                _ = spec.cancel_rx.changed(), if !cancelled => {
+                                    cancelled = true;
+                                    join_set.abort_all();
+                                }
                             }
-                            self.emit_progress(spec.run_id, completed, total, "running");
+                            self.emit_progress(spec.run_id, completed, total, persisted, "running");
                         }
                     }
                 }
@@ -562,10 +571,16 @@ impl FuzzerEngine {
             }
         }
 
-        if !batch.is_empty() && !self.storage.ingest().send_fuzz_batch(batch).await {
-            persist_failed = true;
+        if !batch.is_empty() {
+            match self.storage.ingest().send_fuzz_batch_ack(batch).await {
+                Ok(n) => persisted += n,
+                Err(_) => persist_failed = true,
+            }
         }
         if self.storage.ingest().flush().await.is_err() {
+            persist_failed = true;
+        }
+        if !cancelled && persisted != completed {
             persist_failed = true;
         }
 
@@ -577,10 +592,17 @@ impl FuzzerEngine {
             (FuzzRunStatus::Completed, "completed")
         };
         let _ = self.update_run_status(spec.run_id, final_status);
-        self.emit_progress(spec.run_id, completed, total, status_str);
+        self.emit_progress(spec.run_id, completed, total, persisted, status_str);
     }
 
-    fn emit_progress(&self, run_id: i64, completed: usize, total: usize, status: &str) {
+    fn emit_progress(
+        &self,
+        run_id: i64,
+        completed: usize,
+        total: usize,
+        persisted: usize,
+        status: &str,
+    ) {
         if let Some(ws) = &self.ws_tx {
             let _ = ws.send(
                 serde_json::json!({
@@ -589,6 +611,7 @@ impl FuzzerEngine {
                         "run_id": run_id,
                         "completed": completed,
                         "total": total,
+                        "persisted": persisted,
                         "status": status
                     }
                 })

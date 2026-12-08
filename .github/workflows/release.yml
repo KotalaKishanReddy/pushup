@@ -53,3 +53,19 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Build release binary & archive
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo build --release
+          TAR_NAME="pushup-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -C target/release -czf "${TAR_NAME}" pushup
+          sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256"
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pushup-*-x86_64-unknown-linux-gnu.tar.gz
+            pushup-*-x86_64-unknown-linux-gnu.tar.gz.sha256

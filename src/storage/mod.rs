@@ -14,6 +14,38 @@ use self::cas::CasStore;
 use self::ingest::{spawn_ingest_actor, IngestHandle};
 
 const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
+const MIGRATION_002: &str = include_str!("migrations/002_v1_0_2.sql");
+
+/// Lifecycle completeness state of a captured HTTP exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureState {
+    #[default]
+    Complete,
+    Truncated,
+    Dropped,
+    Failed,
+}
+
+impl CaptureState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Truncated => "truncated",
+            Self::Dropped => "dropped",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "truncated" => Self::Truncated,
+            "dropped" => Self::Dropped,
+            "failed" => Self::Failed,
+            _ => Self::Complete,
+        }
+    }
+}
 
 /// Applies per-connection SQLite PRAGMAs required on every writer and reader connection.
 pub fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
@@ -42,6 +74,7 @@ pub struct CaptureRecord {
     pub req_size_bytes: usize,
     pub resp_size_bytes: usize,
     pub is_truncated: bool,
+    pub capture_state: CaptureState,
 }
 
 /// Paginated history summary returned by `GET /api/history`.
@@ -56,6 +89,7 @@ pub struct CaptureSummary {
     pub status: Option<i32>,
     pub latency_ms: i64,
     pub is_truncated: bool,
+    pub capture_state: CaptureState,
     pub tags_json: String,
 }
 
@@ -143,7 +177,13 @@ impl StorageEngine {
         })?;
 
         let init_conn = Connection::open(&db_path)?;
-        init_conn.execute_batch(MIGRATION_001)?;
+        let version: i64 = init_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            init_conn.execute_batch(MIGRATION_001)?;
+        }
+        if version < 2 {
+            init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_002}\nCOMMIT;"))?;
+        }
         configure_connection(&init_conn)?;
         drop(init_conn);
 
@@ -302,6 +342,7 @@ mod tests {
                 req_size_bytes: 8,
                 resp_size_bytes: 22,
                 is_truncated: false,
+                capture_state: CaptureState::Complete,
             },
             None,
             None,

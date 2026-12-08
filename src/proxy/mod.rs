@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, RwLock, Semaphore};
 
 use crate::daemon::auth::{b64_encode, random_hex};
 use crate::storage::gc::current_time_ms;
-use crate::storage::{CaptureRecord, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
+use crate::storage::{CaptureRecord, CaptureState, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
 
 use self::ca::PushupCa;
 use self::handler::{
@@ -109,21 +109,26 @@ fn header_str(headers: &HeaderMap, name: hyper::header::HeaderName) -> Option<St
 fn persist_completion_blocking(
     storage: &StorageEngine,
     comp: Option<TeeCompletion>,
-) -> (Option<String>, bool, usize) {
+) -> (Option<String>, bool, usize, bool, bool) {
     let Some(c) = comp else {
-        return (None, false, 0);
+        return (None, false, 0, true, false);
     };
+    if c.stream_error {
+        return (None, c.is_truncated, 0, false, true);
+    }
     match c.payload {
         CapturedPayload::Inline(bytes) => {
             if bytes.is_empty() {
-                (None, c.is_truncated, 0)
+                (None, c.is_truncated, 0, false, false)
             } else {
                 let len = bytes.len();
-                let hash = storage.cas().store_bytes(&bytes).ok().map(|(h, _)| h);
-                (hash, c.is_truncated, len)
+                match storage.cas().store_bytes(&bytes) {
+                    Ok((h, _)) => (Some(h), c.is_truncated, len, false, false),
+                    Err(_) => (None, c.is_truncated, len, false, true),
+                }
             }
         }
-        CapturedPayload::Dropped => (None, c.is_truncated, 0),
+        CapturedPayload::Dropped => (None, c.is_truncated, 0, true, false),
     }
 }
 
@@ -443,21 +448,58 @@ impl HttpHandler for PushupHttpHandler {
         let metrics_bg = self.tee_metrics.clone();
         let (parts, body) = res.into_parts();
         let tee = TeeBody::new(body, sem, metrics, move |resp_comp| {
+            let req_comp = req_info.req_body.lock().unwrap().take();
+            let latency_ms = req_info.started_at.elapsed().as_millis() as i64;
             let Ok(_cas_permit) = cas_sem.try_acquire_owned() else {
+                drop(req_comp);
+                drop(resp_comp);
                 metrics_bg
                     .tee_drops
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let record = CaptureRecord {
+                    ts_ms: req_info.ts_ms,
+                    protocol: req_info.protocol,
+                    host: req_info.host,
+                    method: req_info.method,
+                    path: req_info.path,
+                    status,
+                    latency_ms,
+                    req_headers_json: req_info.req_headers_json,
+                    resp_headers_json,
+                    req_blob_hash: None,
+                    resp_blob_hash: None,
+                    req_size_bytes: 0,
+                    resp_size_bytes: 0,
+                    is_truncated: false,
+                    capture_state: CaptureState::Dropped,
+                };
+                storage.ingest().try_send_capture(
+                    record,
+                    req_info.req_mime,
+                    req_info.req_encoding,
+                    resp_mime,
+                    resp_encoding,
+                    256,
+                );
                 return;
             };
-            let req_comp = req_info.req_body.lock().unwrap().take();
             let storage_bg = storage.clone();
-            let latency_ms = req_info.started_at.elapsed().as_millis() as i64;
             tokio::task::spawn_blocking(move || {
                 let _cas_guard = _cas_permit;
-                let (req_hash, req_trunc, req_len) =
+                let (req_hash, req_trunc, req_len, req_dropped, req_failed) =
                     persist_completion_blocking(&storage_bg, req_comp);
-                let (resp_hash, resp_trunc, resp_len) =
+                let (resp_hash, resp_trunc, resp_len, resp_dropped, resp_failed) =
                     persist_completion_blocking(&storage_bg, Some(resp_comp));
+
+                let capture_state = if req_failed || resp_failed {
+                    CaptureState::Failed
+                } else if req_dropped || resp_dropped {
+                    CaptureState::Dropped
+                } else if req_trunc || resp_trunc {
+                    CaptureState::Truncated
+                } else {
+                    CaptureState::Complete
+                };
 
                 let record = CaptureRecord {
                     ts_ms: req_info.ts_ms,
@@ -474,6 +516,7 @@ impl HttpHandler for PushupHttpHandler {
                     req_size_bytes: req_len,
                     resp_size_bytes: resp_len,
                     is_truncated: req_trunc || resp_trunc,
+                    capture_state,
                 };
                 storage_bg.ingest().try_send_capture(
                     record,

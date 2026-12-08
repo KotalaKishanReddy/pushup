@@ -1,6 +1,6 @@
 [package]
 name = "pushup"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -16,6 +16,10 @@ path = "src/daemon/main.rs"
 
 [[bench]]
 name = "scale_bench"
+harness = false
+
+[[bench]]
+name = "proxy_bench"
 harness = false
 
 [dependencies]

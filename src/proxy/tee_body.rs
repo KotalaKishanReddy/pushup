@@ -32,6 +32,7 @@ pub enum CapturedPayload {
 pub struct TeeCompletion {
     pub payload: CapturedPayload,
     pub is_truncated: bool,
+    pub stream_error: bool,
     pub permits: Vec<OwnedSemaphorePermit>,
 }
 
@@ -46,6 +47,7 @@ pub struct TeeBody<B> {
     permits: Vec<OwnedSemaphorePermit>,
     is_truncated: bool,
     capture_dropped: bool,
+    stream_error: bool,
     finished: bool,
     on_complete: Option<Box<dyn FnOnce(TeeCompletion) + Send + Sync>>,
 }
@@ -68,6 +70,7 @@ impl<B> TeeBody<B> {
             permits: Vec::new(),
             is_truncated: false,
             capture_dropped: false,
+            stream_error: false,
             finished: false,
             on_complete: Some(Box::new(on_complete)),
         }
@@ -145,6 +148,7 @@ impl<B> TeeBody<B> {
             cb(TeeCompletion {
                 payload,
                 is_truncated: self.is_truncated,
+                stream_error: self.stream_error,
                 permits,
             });
         }
@@ -178,7 +182,9 @@ where
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
+                self.stream_error = true;
                 self.drop_capture();
+                self.finish();
                 Poll::Ready(Some(Err(e)))
             }
         }
@@ -190,6 +196,14 @@ where
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+impl<B> Drop for TeeBody<B> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish();
+        }
     }
 }
 

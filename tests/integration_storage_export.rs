@@ -3,7 +3,9 @@ use std::fs::File;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
 use pushup::fuzzer::{substitute_markers_and_recalc_length, AttackMode, PayloadIter};
-use pushup::storage::{CaptureRecord, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
+use pushup::storage::{
+    CaptureRecord, CaptureState, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine,
+};
 
 #[tokio::test]
 async fn end_to_end_fts5_search_and_parquet_export() {
@@ -30,6 +32,7 @@ async fn end_to_end_fts5_search_and_parquet_export() {
             req_size_bytes: body.len(),
             resp_size_bytes: body.len(),
             is_truncated: false,
+            capture_state: CaptureState::Complete,
         },
         Some("application/json".to_owned()),
         None,
@@ -224,4 +227,51 @@ async fn replay_client_enforces_total_deadline_on_trickling_server() {
         )
         .await;
     assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn fuzz_batch_ack_propagates_fk_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let bad_attempt = pushup::storage::FuzzAttemptRecord {
+        run_id: 999_999, // Non-existent fuzz_runs.id violates FK
+        ts_ms: pushup::storage::gc::current_time_ms(),
+        payload_json: r#"["a"]"#.to_owned(),
+        status: Some(200),
+        resp_len: 2,
+        latency_ms: 1,
+        resp_blob_hash: None,
+        error_text: None,
+    };
+    let res = engine.ingest().send_fuzz_batch_ack(vec![bad_attempt]).await;
+    assert!(res.is_err(), "expected FK error from durable ack");
+}
+
+#[tokio::test]
+async fn migration_v1_to_v2_backfills_truncated_capture_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pushup.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../src/storage/migrations/001_init.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO requests (ts_ms, protocol, host, method, path, status, latency_ms, req_headers_json, is_truncated)
+             VALUES (1, 'HTTP/1.1', 'a.com', 'GET', '/', 200, 1, '{}', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    let (ver, state): (i64, String) = engine
+        .with_reader(0, |c| {
+            let ver: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let state: String =
+                c.query_row("SELECT capture_state FROM requests WHERE id = 1", [], |r| r.get(0))?;
+            Ok((ver, state))
+        })
+        .unwrap();
+    assert_eq!(ver, 2);
+    assert_eq!(state, "truncated");
 }

@@ -16,6 +16,7 @@ pub struct GcStats {
     pub tmp_files_removed: usize,
     pub blobs_removed: usize,
     pub cas_files_removed: usize,
+    pub cas_delete_errors: usize,
     pub skipped_due_to_export_lease: bool,
 }
 
@@ -74,8 +75,10 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
     tx.commit()?;
 
     for hash in &hashes {
-        if let Ok(true) = cas.delete_blob(hash) {
-            stats.cas_files_removed += 1;
+        match cas.delete_blob(hash) {
+            Ok(true) => stats.cas_files_removed += 1,
+            Ok(false) => {}
+            Err(_) => stats.cas_delete_errors += 1,
         }
     }
 

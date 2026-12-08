@@ -20,7 +20,7 @@ use crate::fuzzer::{
 use crate::proxy::handler::{InterceptDecision, InterceptState};
 use crate::proxy::PushupHttpHandler;
 use crate::storage::{
-    CaptureSummary, FuzzAttemptRecord, MatchReplaceRule, ScopeRule, StorageEngine,
+    CaptureState, CaptureSummary, FuzzAttemptRecord, MatchReplaceRule, ScopeRule, StorageEngine,
 };
 
 use super::auth::{b64_decode, b64_encode, AuthState, SESSION_COOKIE_NAME};
@@ -43,7 +43,7 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/api/auth/session", post(post_auth_session))
+        .route("/api/auth/session", get(get_auth_session).post(post_auth_session))
         .route("/api/auth/ws-ticket", post(post_ws_ticket))
         .route("/api/history", get(get_history))
         .route("/api/history/{id}", get(get_history_detail))
@@ -66,6 +66,24 @@ pub fn build_router(state: AppState) -> Router {
 #[derive(Deserialize)]
 struct BootstrapReq {
     code: String,
+}
+
+async fn get_auth_session(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    match st.auth.session_csrf(&headers).await {
+        Ok(csrf_token) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "csrf_token": csrf_token })),
+        )
+            .into_response(),
+        Err(StatusCode::UNAUTHORIZED) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "error": "session expired or missing" })),
+        )
+            .into_response(),
+        Err(code) => code.into_response(),
+    }
 }
 
 async fn post_auth_session(
@@ -123,14 +141,14 @@ async fn get_history(
     let res = st.storage.with_reader(0, |conn| {
         let mut items = Vec::new();
         let sql = if search_q.trim().is_empty() {
-            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, tags_json
+            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, tags_json, capture_state
              FROM requests
              WHERE id > ?1
                AND (?2 = '' OR host LIKE '%' || ?2 || '%')
                AND (?3 IS NULL OR status = ?3)
              ORDER BY id ASC LIMIT ?4"
         } else {
-            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json
+            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json, r.capture_state
              FROM requests r
              WHERE r.id > ?1
                AND (?2 = '' OR r.host LIKE '%' || ?2 || '%')
@@ -144,6 +162,7 @@ async fn get_history(
 
         let mut stmt = conn.prepare(sql)?;
         let mapper = |r: &rusqlite::Row| -> rusqlite::Result<CaptureSummary> {
+            let state_str: String = r.get(10)?;
             Ok(CaptureSummary {
                 id: r.get(0)?,
                 ts_ms: r.get(1)?,
@@ -154,6 +173,7 @@ async fn get_history(
                 status: r.get(6)?,
                 latency_ms: r.get(7)?,
                 is_truncated: r.get::<_, i64>(8)? != 0,
+                capture_state: CaptureState::from_db(&state_str),
                 tags_json: r.get(9)?,
             })
         };
@@ -189,10 +209,11 @@ async fn get_history_detail(
     let row = st.storage.with_reader(0, |conn| {
         conn.query_row(
             "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
-                    req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, tags_json
+                    req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, tags_json, capture_state
              FROM requests WHERE id = ?1",
             params![id],
             |r| {
+                let state_str: String = r.get(14)?;
                 Ok((
                     serde_json::json!({
                         "id": r.get::<_, i64>(0)?,
@@ -206,6 +227,7 @@ async fn get_history_detail(
                         "req_headers_json": r.get::<_, String>(8)?,
                         "resp_headers_json": r.get::<_, Option<String>>(9)?,
                         "is_truncated": r.get::<_, i64>(12)? != 0,
+                        "capture_state": CaptureState::from_db(&state_str),
                         "tags_json": r.get::<_, String>(13)?,
                     }),
                     r.get::<_, Option<String>>(10)?,

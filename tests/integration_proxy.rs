@@ -160,6 +160,60 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
+    // GET /api/auth/session recovers CSRF token on page reload with Cache-Control: no-store
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let sess_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let sess_json: serde_json::Value = serde_json::from_slice(&sess_bytes).unwrap();
+    assert_eq!(sess_json["csrf_token"], csrf);
+
+    // GET /api/auth/session without cookie -> 401, with cross-site Sec-Fetch-Site -> 403
+    let res_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let res_cross = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cross.status(), StatusCode::FORBIDDEN);
+
     // Invalid modified_raw_b64 in intercept forward returns 400
     let res = app
         .clone()
@@ -364,6 +418,30 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
         bad_edit_resp.contains("502 Bad Gateway"),
         "expected 502 on invalid edited HTTP, got: {bad_edit_resp}"
     );
+
+    // 8. Exhausting cas_persist_sem records CaptureState::Dropped instead of vanishing
+    *handler.intercept.intercept_requests.write().await = false;
+    let held_permits = handler
+        .cas_persist_sem
+        .clone()
+        .acquire_many_owned(64)
+        .await
+        .unwrap();
+    let dropped_cap_resp =
+        send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/edited")).await;
+    assert!(dropped_cap_resp.contains("200 OK"));
+    storage.ingest().flush().await.unwrap();
+    let dropped_count: i64 = storage
+        .with_reader(0, |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM requests WHERE capture_state = 'dropped'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(dropped_count, 1);
+    drop(held_permits);
 }
 
 #[tokio::test]

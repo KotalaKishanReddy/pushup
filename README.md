@@ -24,7 +24,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 -v pushup-data:/da
 Download the latest archive from [Releases](https://github.com/KotalaKishanReddy/pushup/releases):
 
 ```bash
-tar -xzf pushup-v1.0.1-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf pushup-v1.0.2-x86_64-unknown-linux-gnu.tar.gz
 ./pushup start
 ```
 
@@ -54,7 +54,24 @@ cargo build --release
 * `pushup export --out <file.parquet> [--source proxy|fuzzer|all] [--body-mode preview|full|hash-only] [--data-dir <path>]`
 * `pushup gc [--data-dir <path>]`
 
-## Benchmark (Observed on Local Linux `x86_64`)
+## Reproducible Benchmark (`v1.0.2`)
+
+Run the in-process proxy + SQLite WAL + CAS benchmark locally:
+
+```bash
+cargo bench --bench proxy_bench
+```
+
+Measured on Linux `x86_64` (`N = 2000` live HTTP requests, `concurrency = 16`, release/bench profile):
+
+| Metric | Measured (`proxy_bench`) |
+| :--- | :--- |
+| **Throughput** | `27,537.6 req/s` |
+| **Latency (P50 / P95 / P99)** | `0.39 ms` / `0.54 ms` / `0.72 ms` |
+| **Peak RSS (`VmHWM`)** | `21.88 MB` |
+| **Persisted / Loss Rate** | `2000 / 2000` (`0.00%` loss) |
+
+### Legacy Comparison (`v1.0.1` vs `caido-cli 0.60.0`)
 
 | Metric | `pushup v1.0.1` | `caido-cli 0.60.0` |
 | :--- | :--- | :--- |
