@@ -237,7 +237,9 @@ async fn control_api_enforces_host_origin_csrf_and_ws_ticket() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
     // Pitchfork with mismatched wordlist count returns 400
-    let tpl_b64 = pushup::daemon::auth::b64_encode("GET /?a=§1§&b=§2§ HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes());
+    let tpl_b64 = pushup::daemon::auth::b64_encode(
+        "GET /?a=§1§&b=§2§ HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(),
+    );
     let res = app
         .clone()
         .oneshot(
@@ -272,11 +274,7 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
                 let mut enc = GzEncoder::new(Vec::new(), Compression::default());
                 enc.write_all(b"secret_old_value").unwrap();
                 let gz = enc.finish().unwrap();
-                (
-                    [(header::CONTENT_ENCODING, "gzip")],
-                    gz,
-                )
-                    .into_response()
+                ([(header::CONTENT_ENCODING, "gzip")], gz).into_response()
             }),
         );
     tokio::spawn(async move {
@@ -308,7 +306,10 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
 
     // 3. Plain HTTP capture -> SQLite + FTS5
     let raw_resp = send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/hello")).await;
-    assert!(raw_resp.contains("200 OK"), "unexpected response: {raw_resp}");
+    assert!(
+        raw_resp.contains("200 OK"),
+        "unexpected response: {raw_resp}"
+    );
     assert!(raw_resp.contains("hello_pushup_marker"));
 
     let mut count = 0i64;
@@ -341,7 +342,10 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
         enabled: true,
     }];
     let gz_resp = send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/gzip")).await;
-    assert!(gz_resp.contains("200 OK"), "unexpected gzip response: {gz_resp}");
+    assert!(
+        gz_resp.contains("200 OK"),
+        "unexpected gzip response: {gz_resp}"
+    );
     assert!(
         gz_resp.contains("rewritten_new_value"),
         "expected decompressed/rewritten body in: {gz_resp}"
@@ -361,7 +365,12 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
-    assert!(handler.intercept.resolve(&pending_id, InterceptDecision::Drop).await);
+    assert!(
+        handler
+            .intercept
+            .resolve(&pending_id, InterceptDecision::Drop)
+            .await
+    );
     let dropped_resp = req_fut.await.unwrap();
     assert!(
         dropped_resp.contains("502 Bad Gateway"),
@@ -378,7 +387,8 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
-    let edited_req = format!("GET http://{upstream_addr}/edited HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+    let edited_req =
+        format!("GET http://{upstream_addr}/edited HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
     assert!(
         handler
             .intercept
@@ -423,29 +433,26 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
         "expected 502 on invalid edited HTTP, got: {bad_edit_resp}"
     );
 
-    // 8. Exhausting cas_persist_sem records CaptureState::Dropped instead of vanishing
+    // 8. Closing persistence admission barrier records CaptureState::Failed with explicit reason
     *handler.intercept.intercept_requests.write().await = false;
-    let held_permits = handler
-        .cas_persist_sem
-        .clone()
-        .acquire_many_owned(pushup::proxy::CAS_PERSIST_CONCURRENCY as u32)
+    handler
+        .drain_cas_persists(Duration::from_secs(5))
         .await
         .unwrap();
-    let dropped_cap_resp =
+    let post_drain_resp =
         send_proxy_http(proxy_addr, &format!("http://{upstream_addr}/edited")).await;
-    assert!(dropped_cap_resp.contains("200 OK"));
+    assert!(post_drain_resp.contains("200 OK"));
     storage.ingest().flush().await.unwrap();
-    let dropped_count: i64 = storage
+    let failed_count: i64 = storage
         .with_reader(0, |c| {
             c.query_row(
-                "SELECT COUNT(*) FROM requests WHERE capture_state = 'dropped'",
+                "SELECT COUNT(*) FROM requests WHERE capture_state = 'failed' AND error_text = 'persistence pipeline shutting down'",
                 [],
                 |r| r.get(0),
             )
         })
         .unwrap();
-    assert_eq!(dropped_count, 1);
-    drop(held_permits);
+    assert_eq!(failed_count, 1);
 }
 
 #[tokio::test]
@@ -472,7 +479,10 @@ async fn live_proxy_blocks_loopback_when_allow_remote_without_loopback_flag() {
     });
 
     let resp = send_proxy_http(proxy_addr, "http://127.0.0.1:9999/secret").await;
-    assert!(resp.contains("403 Forbidden"), "expected 403 SSRF block, got: {resp}");
+    assert!(
+        resp.contains("403 Forbidden"),
+        "expected 403 SSRF block, got: {resp}"
+    );
 }
 
 #[tokio::test]
@@ -602,7 +612,10 @@ async fn unedited_intercept_preserves_duplicate_headers_verbatim() {
     assert!(
         handler
             .intercept
-            .resolve(&pending_id, InterceptDecision::Forward { modified_raw: None })
+            .resolve(
+                &pending_id,
+                InterceptDecision::Forward { modified_raw: None }
+            )
             .await
     );
     let resp = req_fut.await.unwrap();

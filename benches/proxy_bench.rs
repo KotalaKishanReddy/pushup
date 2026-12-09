@@ -20,15 +20,23 @@ fn free_addr() -> SocketAddr {
     l.local_addr().unwrap()
 }
 
-fn read_vm_hwm_kb() -> Option<u64> {
+fn read_proc_kb(prefix: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
+        if let Some(rest) = line.strip_prefix(prefix) {
             let num = rest.split_whitespace().next()?.parse::<u64>().ok()?;
             return Some(num);
         }
     }
     None
+}
+
+fn read_vm_hwm_kb() -> Option<u64> {
+    read_proc_kb("VmHWM:")
+}
+
+fn read_vm_rss_kb() -> Option<u64> {
+    read_proc_kb("VmRSS:")
 }
 
 fn gen_gzip_body(id: usize) -> Vec<u8> {
@@ -119,6 +127,7 @@ fn main() {
 
         const TOTAL_REQS: usize = 2000;
         const CONCURRENCY: usize = 16;
+        let idle_rss_mb = read_vm_rss_kb().map(|kb| kb as f64 / 1024.0).unwrap_or(0.0);
         let mut latencies_us = Vec::with_capacity(TOTAL_REQS);
         let wall_start = Instant::now();
 
@@ -212,15 +221,23 @@ fn main() {
         let p99 = latencies_us[(TOTAL_REQS * 99) / 100] as f64 / 1000.0;
         let rps = TOTAL_REQS as f64 / persisted_wall.as_secs_f64();
         let peak_rss_mb = read_vm_hwm_kb().map(|kb| kb as f64 / 1024.0).unwrap_or(0.0);
+        let post_rss_mb = read_vm_rss_kb().map(|kb| kb as f64 / 1024.0).unwrap_or(0.0);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
 
         println!(
-            "proxy_bench (N={TOTAL_REQS} incompressible 512B bodies, concurrency={CONCURRENCY}):"
+            "proxy_bench (N={TOTAL_REQS} incompressible 512B bodies, concurrency={CONCURRENCY}, os={}/{}, cpus={cpus}):",
+            std::env::consts::OS,
+            std::env::consts::ARCH
         );
         println!("  Persisted RPS: {rps:.1} req/s");
         println!("  Latency P50:   {p50:.2} ms");
         println!("  Latency P95:   {p95:.2} ms");
         println!("  Latency P99:   {p99:.2} ms");
+        println!("  Idle RSS:      {idle_rss_mb:.2} MB (VmRSS)");
         println!("  Peak RSS:      {peak_rss_mb:.2} MB (VmHWM)");
+        println!("  Post RSS:      {post_rss_mb:.2} MB (VmRSS)");
         println!("  Verified:      {complete_count}/{TOTAL_REQS} (loss=0.00%, 100% CAS verified)");
     });
 }
