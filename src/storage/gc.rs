@@ -83,6 +83,26 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
         }
     }
 
+    // Reconcile any orphaned CAS files that were written to disk before a failed DB commit.
+    let sim_offset_ms = (now_ms - current_time_ms()).max(0) as u64;
+    let orphan_grace = grace.saturating_sub(Duration::from_millis(sim_offset_ms));
+    let (orphan_removed, orphan_errors) = cas.sweep_unindexed_orphans(orphan_grace, |hash| {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM blobs WHERE hash = ?1
+                UNION ALL
+                SELECT 1 FROM requests WHERE req_blob_hash = ?1 OR resp_blob_hash = ?1
+                UNION ALL
+                SELECT 1 FROM fuzz_attempts WHERE resp_blob_hash = ?1
+            )",
+            params![hash],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
+    });
+    stats.cas_files_removed += orphan_removed;
+    stats.cas_delete_errors += orphan_errors;
+
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(stats)
 }

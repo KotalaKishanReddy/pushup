@@ -43,6 +43,7 @@ pub struct TeeMetrics {
     pub cas_write_errors: AtomicU64,
     pub cas_compression_errors: AtomicU64,
     pub database_commit_errors: AtomicU64,
+    pub worker_panics: AtomicU64,
 
     // Duration accumulators (milliseconds)
     pub persistence_duration_ms_total: AtomicU64,

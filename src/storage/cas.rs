@@ -210,6 +210,69 @@ impl CasStore {
         }
     }
 
+    /// Walks the 2-level sharded CAS tree (skipping `cas/tmp/`) and removes any `<hash>.zst`
+    /// file older than `grace` for which `is_referenced(hash)` returns `false`.
+    /// Returns `(files_removed, delete_errors)`.
+    pub fn sweep_unindexed_orphans<F>(
+        &self,
+        grace: std::time::Duration,
+        mut is_referenced: F,
+    ) -> (usize, usize)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut removed = 0usize;
+        let mut errors = 0usize;
+        let Ok(l1_entries) = fs::read_dir(&self.root) else {
+            return (0, 0);
+        };
+        let now = std::time::SystemTime::now();
+        for l1 in l1_entries.flatten() {
+            let l1_path = l1.path();
+            if l1_path == self.tmp_dir || !l1_path.is_dir() {
+                continue;
+            }
+            let Ok(l2_entries) = fs::read_dir(&l1_path) else {
+                continue;
+            };
+            for l2 in l2_entries.flatten() {
+                let l2_path = l2.path();
+                if !l2_path.is_dir() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&l2_path) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let fpath = file.path();
+                    if fpath.extension().and_then(|e| e.to_str()) != Some("zst") {
+                        continue;
+                    }
+                    let Some(hash) = fpath.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if let Ok(meta) = file.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            if let Ok(age) = now.duration_since(modified) {
+                                if age < grace {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if !is_referenced(hash) {
+                        match fs::remove_file(&fpath) {
+                            Ok(()) => removed += 1,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(_) => errors += 1,
+                        }
+                    }
+                }
+            }
+        }
+        (removed, errors)
+    }
+
     /// Verifies a stored CAS blob's decompressed contents match its BLAKE3 hex filename.
     pub fn verify_blob(&self, hash_hex: &str) -> io::Result<bool> {
         let path = self.blob_path(hash_hex)?;

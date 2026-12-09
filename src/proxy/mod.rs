@@ -93,14 +93,19 @@ impl Drop for InFlightGuard {
                 capture_state: CaptureState::Failed,
                 error_text: Some("upstream transport error or aborted".to_owned()),
             };
-            inner.storage.ingest().try_send_capture(
+            if !inner.storage.ingest().try_send_capture(
                 record,
                 inner.req_mime.take(),
                 inner.req_encoding.take(),
                 None,
                 None,
                 256,
-            );
+            ) {
+                inner
+                    .tee_metrics
+                    .database_commit_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }

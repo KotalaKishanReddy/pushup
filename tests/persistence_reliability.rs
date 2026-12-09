@@ -579,3 +579,188 @@ async fn database_commit_error_propagates_to_metrics_on_closed_ingest() {
     assert_eq!(metrics.captures_completed.load(Ordering::Relaxed), 0);
     assert_eq!(metrics.capture_memory_bytes.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn orphaned_cas_blob_from_failed_db_commit_is_reconciled_by_gc() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use pushup::proxy::persistence::{PersistenceJob, PersistencePipeline};
+    use pushup::proxy::tee_body::{TeeBody, TeeMetrics};
+    use tokio::sync::Semaphore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let metrics = Arc::new(TeeMetrics::default());
+    let pipeline = PersistencePipeline::new(
+        PersistenceConfig::default(),
+        storage.clone(),
+        metrics.clone(),
+    )
+    .unwrap();
+
+    // Shut down DB ingest before submitting so CAS write succeeds but SQLite commit fails.
+    storage.shutdown().await.unwrap();
+
+    let payload_bytes = b"orphan-cas-reconcile-payload";
+    let expected_hash = blake3::hash(payload_bytes).to_hex().to_string();
+    let tee_sem = Arc::new(Semaphore::new(1024 * 1024));
+
+    let req_slot = Arc::new(std::sync::Mutex::new(None));
+    let req_slot_cb = req_slot.clone();
+    let req_tee = TeeBody::new(
+        Full::new(Bytes::new()).map_err(|never| match never {}),
+        tee_sem.clone(),
+        metrics.clone(),
+        move |comp| *req_slot_cb.lock().unwrap() = Some(comp),
+    );
+    let _ = req_tee.collect().await.unwrap();
+    let req_comp = req_slot.lock().unwrap().take();
+
+    let resp_slot = Arc::new(std::sync::Mutex::new(None));
+    let resp_slot_cb = resp_slot.clone();
+    let resp_tee = TeeBody::new(
+        Full::new(Bytes::from_static(payload_bytes)).map_err(|never| match never {}),
+        tee_sem,
+        metrics.clone(),
+        move |comp| *resp_slot_cb.lock().unwrap() = Some(comp),
+    );
+    let _ = resp_tee.collect().await.unwrap();
+    let resp_comp = resp_slot.lock().unwrap().take().unwrap();
+
+    assert!(pipeline.try_submit(PersistenceJob {
+        req_comp,
+        resp_comp,
+        ts_ms: 1_700_000_000_000,
+        latency_ms: 1,
+        protocol: "HTTP/1.1".to_owned(),
+        host: "example.local".to_owned(),
+        method: "GET".to_owned(),
+        path: "/orphan".to_owned(),
+        status: Some(200),
+        req_headers_json: "[]".to_owned(),
+        resp_headers_json: Some("[]".to_owned()),
+        req_mime: None,
+        req_encoding: None,
+        resp_mime: None,
+        resp_encoding: None,
+    }));
+    pipeline.shutdown(Duration::from_secs(5)).await.unwrap();
+
+    assert_eq!(metrics.database_commit_errors.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.captures_completed.load(Ordering::Relaxed), 0);
+    let blob_path = storage.cas().blob_path(&expected_hash).unwrap();
+    assert!(blob_path.exists(), "CAS blob should exist before GC");
+
+    // Reopen storage and run GC after grace period to reconcile the unreferenced CAS blob.
+    let reopened = StorageEngine::open(dir.path()).unwrap();
+    let future_ms = pushup::storage::gc::current_time_ms() + 120_000;
+    let gc_stats = reopened.run_gc(future_ms).unwrap();
+    assert!(gc_stats.cas_files_removed >= 1);
+    assert!(
+        !blob_path.exists(),
+        "orphaned CAS blob should be removed by GC"
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[test]
+fn corrupted_cas_blob_is_detected_by_verify_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = pushup::storage::cas::CasStore::open(dir.path()).unwrap();
+    let (hash, _) = cas.store_bytes(b"valid-cas-payload").unwrap();
+    assert!(cas.verify_blob(&hash).unwrap());
+
+    // Corrupt the stored zstd file on disk.
+    let path = cas.blob_path(&hash).unwrap();
+    std::fs::write(&path, b"corrupted-not-zstd").unwrap();
+    assert!(!cas.verify_blob(&hash).unwrap());
+}
+
+#[tokio::test]
+async fn stream_abort_mid_body_records_failed_and_releases_all_reservations() {
+    use bytes::Bytes;
+    use http_body::Frame;
+    use http_body_util::{BodyExt, StreamBody};
+    use pushup::proxy::persistence::{PersistenceJob, PersistencePipeline};
+    use pushup::proxy::tee_body::{TeeBody, TeeMetrics};
+    use tokio::sync::Semaphore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let metrics = Arc::new(TeeMetrics::default());
+    let pipeline = PersistencePipeline::new(
+        PersistenceConfig::default(),
+        storage.clone(),
+        metrics.clone(),
+    )
+    .unwrap();
+
+    let budget = 64 * 1024;
+    let tee_sem = Arc::new(Semaphore::new(budget));
+
+    let req_slot = Arc::new(std::sync::Mutex::new(None));
+    let req_slot_cb = req_slot.clone();
+    let req_tee = TeeBody::new(
+        http_body_util::Full::new(Bytes::new()).map_err(|never| match never {}),
+        tee_sem.clone(),
+        metrics.clone(),
+        move |comp| *req_slot_cb.lock().unwrap() = Some(comp),
+    );
+    let _ = req_tee.collect().await.unwrap();
+    let req_comp = req_slot.lock().unwrap().take();
+
+    let resp_slot = Arc::new(std::sync::Mutex::new(None));
+    let resp_slot_cb = resp_slot.clone();
+    let frames: Vec<Result<Frame<Bytes>, hudsucker::Error>> = vec![
+        Ok(Frame::data(Bytes::from(vec![b'A'; 4096]))),
+        Ok(Frame::data(Bytes::from(vec![b'B'; 4096]))),
+    ];
+    let stream_body = StreamBody::new(hudsucker::futures::stream::iter(frames));
+    let mut resp_tee = TeeBody::new(stream_body, tee_sem.clone(), metrics.clone(), move |comp| {
+        *resp_slot_cb.lock().unwrap() = Some(comp);
+    });
+    // Poll only first frame, then drop TeeBody to simulate mid-stream cancellation/abort.
+    let _ = resp_tee.frame().await;
+    drop(resp_tee);
+
+    let resp_comp = resp_slot.lock().unwrap().take().unwrap();
+    assert!(resp_comp.stream_error);
+    assert!(pipeline.try_submit(PersistenceJob {
+        req_comp,
+        resp_comp,
+        ts_ms: 1_700_000_000_000,
+        latency_ms: 1,
+        protocol: "HTTP/1.1".to_owned(),
+        host: "example.local".to_owned(),
+        method: "GET".to_owned(),
+        path: "/aborted".to_owned(),
+        status: Some(200),
+        req_headers_json: "[]".to_owned(),
+        resp_headers_json: Some("[]".to_owned()),
+        req_mime: None,
+        req_encoding: None,
+        resp_mime: None,
+        resp_encoding: None,
+    }));
+
+    pipeline.shutdown(Duration::from_secs(5)).await.unwrap();
+    storage.ingest().flush().await.unwrap();
+
+    assert_eq!(metrics.stream_aborts.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.captures_failed.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.captures_completed.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.capture_memory_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(tee_sem.available_permits(), budget);
+
+    let state: String = storage
+        .with_reader(0, |c| {
+            c.query_row(
+                "SELECT capture_state FROM requests WHERE path = '/aborted'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(state, "failed");
+    storage.shutdown().await.unwrap();
+}

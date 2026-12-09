@@ -1051,6 +1051,7 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
         "cas_write_errors": tm.cas_write_errors.load(Ordering::Relaxed),
         "cas_compression_errors": tm.cas_compression_errors.load(Ordering::Relaxed),
         "database_commit_errors": tm.database_commit_errors.load(Ordering::Relaxed),
+        "worker_panics": tm.worker_panics.load(Ordering::Relaxed),
         "persistence_duration_ms_total": tm.persistence_duration_ms_total.load(Ordering::Relaxed),
         "database_commit_duration_ms_total": tm.database_commit_duration_ms_total.load(Ordering::Relaxed),
         "shutdown_drain_duration_ms": tm.shutdown_drain_duration_ms.load(Ordering::Relaxed),

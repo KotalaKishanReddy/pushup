@@ -106,6 +106,10 @@ impl Drop for WorkerActiveGuard {
         self.metrics
             .persistence_workers_active
             .fetch_sub(1, Ordering::Relaxed);
+        if std::thread::panicking() {
+            self.metrics.worker_panics.fetch_add(1, Ordering::Relaxed);
+            self.metrics.captures_failed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -299,14 +303,18 @@ impl PersistencePipeline {
             capture_state: state,
             error_text: Some(reason.to_owned()),
         };
-        self.storage.ingest().try_send_capture(
+        if !self.storage.ingest().try_send_capture(
             record,
             job.req_mime,
             job.req_encoding,
             job.resp_mime,
             job.resp_encoding,
             256,
-        );
+        ) {
+            self.metrics
+                .database_commit_errors
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Closes the admission barrier, drains all accepted persistence jobs, and joins all
