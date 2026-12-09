@@ -1,5 +1,6 @@
 pub mod ca;
 pub mod handler;
+pub mod persistence;
 pub mod tee_body;
 
 use std::net::SocketAddr;
@@ -14,18 +15,22 @@ use tokio::sync::{broadcast, RwLock, Semaphore};
 
 use crate::daemon::auth::{b64_encode, random_hex};
 use crate::storage::gc::current_time_ms;
-use crate::storage::{CaptureRecord, CaptureState, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine};
+use crate::storage::{
+    CaptureRecord, CaptureState, MatchReplaceRule, MatchReplaceTarget, ScopeRule, StorageEngine,
+};
 
 use self::ca::PushupCa;
 use self::handler::{
     apply_body_rules, apply_header_rules, build_tls_client_config,
     bytes_and_trailers_to_hudsucker_body, enforce_ssrf_connect_ws_policy, is_in_scope,
     is_loop_target, is_loopback_or_link_local, parse_edited_request, parse_edited_response,
-    serialize_request_wire, serialize_response_wire,
-    try_buffer_body_capped, ChainedBody, InterceptDecision, InterceptState, MatchReplaceBudget,
-    PendingInterceptInfo, PolicyResolver, MATCH_REPLACE_MAX_BODY_BYTES,
+    serialize_request_wire, serialize_response_wire, try_buffer_body_capped, ChainedBody,
+    InterceptDecision, InterceptState, MatchReplaceBudget, PendingInterceptInfo, PolicyResolver,
+    MATCH_REPLACE_MAX_BODY_BYTES,
 };
-use self::tee_body::{CapturedPayload, TeeBody, TeeCompletion, TeeMetrics, GLOBAL_CAPTURE_BUDGET_BYTES};
+pub use self::persistence::{PersistenceConfig, CAS_PERSIST_CONCURRENCY, CAS_PERSIST_WORKERS};
+use self::persistence::{PersistenceJob, PersistencePipeline};
+use self::tee_body::{TeeBody, TeeCompletion, TeeMetrics};
 
 /// Proxy server configuration.
 #[derive(Debug, Clone)]
@@ -50,6 +55,7 @@ struct InFlightInner {
     req_encoding: Option<String>,
     req_body: Arc<Mutex<Option<TeeCompletion>>>,
     storage: Arc<StorageEngine>,
+    tee_metrics: Arc<TeeMetrics>,
 }
 
 struct InFlightGuard {
@@ -61,6 +67,14 @@ impl Drop for InFlightGuard {
         if let Some(mut inner) = self.inner.lock().unwrap().take() {
             let req_comp = inner.req_body.lock().unwrap().take();
             drop(req_comp);
+            inner
+                .tee_metrics
+                .stream_aborts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            inner
+                .tee_metrics
+                .captures_failed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let record = CaptureRecord {
                 ts_ms: inner.ts_ms,
                 protocol: std::mem::take(&mut inner.protocol),
@@ -91,11 +105,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Maximum queued CAS persistence jobs awaiting worker execution.
-pub const CAS_PERSIST_CONCURRENCY: usize = 4096;
-/// Maximum concurrent `spawn_blocking` CAS persistence workers.
-pub const CAS_PERSIST_WORKERS: usize = 16;
-
 /// Live `hudsucker::HttpHandler` wiring `Scope`, `Match & Replace`, `Intercept`, `TeeBody`,
 /// and `StorageEngine` capture ingestion.
 #[derive(Clone)]
@@ -106,8 +115,7 @@ pub struct PushupHttpHandler {
     pub match_replace_rules: Arc<RwLock<Vec<MatchReplaceRule>>>,
     pub intercept: InterceptState,
     pub tee_semaphore: Arc<Semaphore>,
-    pub cas_persist_sem: Arc<Semaphore>,
-    cas_worker_sem: Arc<Semaphore>,
+    pub persistence: Arc<PersistencePipeline>,
     pub tee_metrics: Arc<TeeMetrics>,
     pub mr_budget: MatchReplaceBudget,
     pub ws_tx: broadcast::Sender<String>,
@@ -120,35 +128,47 @@ impl PushupHttpHandler {
         storage: Arc<StorageEngine>,
         ws_tx: broadcast::Sender<String>,
     ) -> Self {
+        Self::new_with_persistence(config, storage, ws_tx, PersistenceConfig::default())
+            .expect("default persistence config is valid")
+    }
+
+    pub fn new_with_persistence(
+        config: ProxyConfig,
+        storage: Arc<StorageEngine>,
+        ws_tx: broadcast::Sender<String>,
+        persistence_config: PersistenceConfig,
+    ) -> Result<Self, String> {
+        persistence_config.validate()?;
         let initial_scope = storage.load_scope_rules().unwrap_or_default();
         let initial_mr = storage.load_match_replace_rules().unwrap_or_default();
-        Self {
+        let tee_metrics = Arc::new(TeeMetrics::default());
+        let tee_semaphore = Arc::new(Semaphore::new(
+            persistence_config.global_capture_budget_bytes,
+        ));
+        let persistence = Arc::new(PersistencePipeline::new(
+            persistence_config,
+            storage.clone(),
+            tee_metrics.clone(),
+        )?);
+        Ok(Self {
             config,
             storage,
             scope_rules: Arc::new(RwLock::new(initial_scope)),
             match_replace_rules: Arc::new(RwLock::new(initial_mr)),
             intercept: InterceptState::default(),
-            tee_semaphore: Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES)),
-            cas_persist_sem: Arc::new(Semaphore::new(CAS_PERSIST_CONCURRENCY)),
-            cas_worker_sem: Arc::new(Semaphore::new(CAS_PERSIST_WORKERS)),
-            tee_metrics: Arc::new(TeeMetrics::default()),
+            tee_semaphore,
+            persistence,
+            tee_metrics,
             mr_budget: MatchReplaceBudget::default(),
             ws_tx,
             in_flight: None,
-        }
+        })
     }
 
-    /// Waits up to `timeout` for all in-flight `spawn_blocking` CAS persistence tasks to finish.
+    /// Closes the persistence admission barrier and waits up to `timeout` for all accepted
+    /// capture jobs to finish CAS storage and SQLite commit. Idempotent.
     pub async fn drain_cas_persists(&self, timeout: std::time::Duration) -> Result<(), String> {
-        let _permits = tokio::time::timeout(
-            timeout,
-            self.cas_persist_sem
-                .acquire_many(CAS_PERSIST_CONCURRENCY as u32),
-        )
-        .await
-        .map_err(|_| "timed out draining CAS persistence tasks".to_owned())?
-        .map_err(|_| "CAS persistence semaphore closed".to_owned())?;
-        Ok(())
+        self.persistence.shutdown(timeout).await
     }
 }
 
@@ -165,32 +185,6 @@ fn header_str(headers: &HeaderMap, name: hyper::header::HeaderName) -> Option<St
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned)
-}
-
-fn persist_completion_blocking(
-    storage: &StorageEngine,
-    comp: Option<TeeCompletion>,
-) -> (Option<String>, bool, usize, bool, bool) {
-    let Some(c) = comp else {
-        return (None, false, 0, true, false);
-    };
-    if c.stream_error {
-        return (None, c.is_truncated, 0, false, true);
-    }
-    match c.payload {
-        CapturedPayload::Inline(bytes) => {
-            if bytes.is_empty() {
-                (None, c.is_truncated, 0, false, false)
-            } else {
-                let len = bytes.len();
-                match storage.cas().store_bytes(&bytes) {
-                    Ok((h, _)) => (Some(h), c.is_truncated, len, false, false),
-                    Err(_) => (None, c.is_truncated, len, false, true),
-                }
-            }
-        }
-        CapturedPayload::Dropped => (None, c.is_truncated, 0, true, false),
-    }
 }
 
 impl HttpHandler for PushupHttpHandler {
@@ -267,11 +261,7 @@ impl HttpHandler for PushupHttpHandler {
 
         // 1. Match & Replace (headers + <= 1 MB body via ChainedBody, releasing permit before Intercept)
         let mr_rules = self.match_replace_rules.read().await.clone();
-        apply_header_rules(
-            req.headers_mut(),
-            &mr_rules,
-            MatchReplaceTarget::ReqHeader,
-        );
+        apply_header_rules(req.headers_mut(), &mr_rules, MatchReplaceTarget::ReqHeader);
         let has_req_body_rules = mr_rules
             .iter()
             .any(|r| r.enabled && r.target == MatchReplaceTarget::ReqBody);
@@ -292,7 +282,10 @@ impl HttpHandler for PushupHttpHandler {
                             MatchReplaceTarget::ReqBody,
                         )
                         .unwrap_or(buf);
-                        Request::from_parts(parts, bytes_and_trailers_to_hudsucker_body(out, trailers))
+                        Request::from_parts(
+                            parts,
+                            bytes_and_trailers_to_hudsucker_body(out, trailers),
+                        )
                     }
                     Err((frames, tail)) => {
                         Request::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
@@ -338,25 +331,25 @@ impl HttpHandler for PushupHttpHandler {
                         }
                         Ok(InterceptDecision::Forward {
                             modified_raw: Some(edited),
-                        }) => {
-                            match parse_edited_request(&edited, &parts.uri, parts.version) {
-                                Ok((new_req, _)) => new_req,
-                                Err(err) => {
-                                    self.in_flight = None;
-                                    return Response::builder()
-                                        .status(StatusCode::BAD_GATEWAY)
-                                        .body(hudsucker::Body::from(format!(
-                                            "Invalid edited HTTP request: {err}"
-                                        )))
-                                        .unwrap()
-                                        .into();
-                                }
+                        }) => match parse_edited_request(&edited, &parts.uri, parts.version) {
+                            Ok((new_req, _)) => new_req,
+                            Err(err) => {
+                                self.in_flight = None;
+                                return Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .body(hudsucker::Body::from(format!(
+                                        "Invalid edited HTTP request: {err}"
+                                    )))
+                                    .unwrap()
+                                    .into();
                             }
+                        },
+                        Ok(InterceptDecision::Forward { modified_raw: None }) => {
+                            Request::from_parts(
+                                parts,
+                                bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                            )
                         }
-                        Ok(InterceptDecision::Forward { modified_raw: None }) => Request::from_parts(
-                            parts,
-                            bytes_and_trailers_to_hudsucker_body(buf, trailers),
-                        ),
                         Err(reason) => {
                             let _ = self.ws_tx.send(
                                 serde_json::json!({
@@ -387,6 +380,9 @@ impl HttpHandler for PushupHttpHandler {
         }
 
         // 3. TeeBody
+        self.tee_metrics
+            .captures_started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let req_slot = Arc::new(Mutex::new(None));
         let req_slot_cb = req_slot.clone();
         self.in_flight = Some(Arc::new(InFlightGuard {
@@ -394,11 +390,7 @@ impl HttpHandler for PushupHttpHandler {
                 started_at: Instant::now(),
                 ts_ms: current_time_ms(),
                 protocol: format!("{:?}", req.version()),
-                host: req
-                    .uri()
-                    .host()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(host),
+                host: req.uri().host().map(ToOwned::to_owned).unwrap_or(host),
                 method: req.method().as_str().to_owned(),
                 path: req
                     .uri()
@@ -410,13 +402,15 @@ impl HttpHandler for PushupHttpHandler {
                 req_encoding: header_str(req.headers(), hyper::header::CONTENT_ENCODING),
                 req_body: req_slot,
                 storage: self.storage.clone(),
+                tee_metrics: self.tee_metrics.clone(),
             })),
         }));
 
         let sem = self.tee_semaphore.clone();
         let metrics = self.tee_metrics.clone();
+        let max_wire = self.persistence.config().max_wire_capture_bytes;
         let (parts, body) = req.into_parts();
-        let tee = TeeBody::new(body, sem, metrics, move |comp| {
+        let tee = TeeBody::new_with_limit(body, sem, metrics, max_wire, move |comp| {
             *req_slot_cb.lock().unwrap() = Some(comp);
         });
         Request::from_parts(parts, tee.into_hudsucker_body()).into()
@@ -436,11 +430,7 @@ impl HttpHandler for PushupHttpHandler {
 
         // 1. Match & Replace (headers + <= 1 MB body via ChainedBody)
         let mr_rules = self.match_replace_rules.read().await.clone();
-        apply_header_rules(
-            res.headers_mut(),
-            &mr_rules,
-            MatchReplaceTarget::RespHeader,
-        );
+        apply_header_rules(res.headers_mut(), &mr_rules, MatchReplaceTarget::RespHeader);
         let has_resp_body_rules = mr_rules
             .iter()
             .any(|r| r.enabled && r.target == MatchReplaceTarget::RespBody);
@@ -461,7 +451,10 @@ impl HttpHandler for PushupHttpHandler {
                             MatchReplaceTarget::RespBody,
                         )
                         .unwrap_or(buf);
-                        Response::from_parts(parts, bytes_and_trailers_to_hudsucker_body(out, trailers))
+                        Response::from_parts(
+                            parts,
+                            bytes_and_trailers_to_hudsucker_body(out, trailers),
+                        )
                     }
                     Err((frames, tail)) => {
                         Response::from_parts(parts, ChainedBody::from_frames(frames, Some(tail)))
@@ -504,23 +497,23 @@ impl HttpHandler for PushupHttpHandler {
                         }
                         Ok(InterceptDecision::Forward {
                             modified_raw: Some(edited),
-                        }) => {
-                            match parse_edited_response(&edited, parts.version) {
-                                Ok((new_res, _)) => new_res,
-                                Err(err) => {
-                                    return Response::builder()
-                                        .status(StatusCode::BAD_GATEWAY)
-                                        .body(hudsucker::Body::from(format!(
-                                            "Invalid edited HTTP response: {err}"
-                                        )))
-                                        .unwrap();
-                                }
+                        }) => match parse_edited_response(&edited, parts.version) {
+                            Ok((new_res, _)) => new_res,
+                            Err(err) => {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .body(hudsucker::Body::from(format!(
+                                        "Invalid edited HTTP response: {err}"
+                                    )))
+                                    .unwrap();
                             }
+                        },
+                        Ok(InterceptDecision::Forward { modified_raw: None }) => {
+                            Response::from_parts(
+                                parts,
+                                bytes_and_trailers_to_hudsucker_body(buf, trailers),
+                            )
                         }
-                        Ok(InterceptDecision::Forward { modified_raw: None }) => Response::from_parts(
-                            parts,
-                            bytes_and_trailers_to_hudsucker_body(buf, trailers),
-                        ),
                         Err(reason) => {
                             let _ = self.ws_tx.send(
                                 serde_json::json!({
@@ -548,117 +541,37 @@ impl HttpHandler for PushupHttpHandler {
             };
         }
 
-        // 3. TeeBody + offloaded spawn_blocking CAS compression
+        // 3. TeeBody + bounded persistence pipeline (zero per-request task spawning)
+        self.persistence.wait_capacity_if_durable().await;
         let status = Some(res.status().as_u16() as i32);
         let resp_headers_json = Some(headers_to_json(res.headers()));
         let resp_mime = header_str(res.headers(), hyper::header::CONTENT_TYPE);
         let resp_encoding = header_str(res.headers(), hyper::header::CONTENT_ENCODING);
 
-        let storage = self.storage.clone();
         let sem = self.tee_semaphore.clone();
-        let cas_sem = self.cas_persist_sem.clone();
-        let cas_worker_sem = self.cas_worker_sem.clone();
+        let persistence = self.persistence.clone();
         let metrics = self.tee_metrics.clone();
-        let metrics_bg = self.tee_metrics.clone();
+        let max_wire = self.persistence.config().max_wire_capture_bytes;
         let (parts, body) = res.into_parts();
-        let tee = TeeBody::new(body, sem, metrics, move |resp_comp| {
+        let tee = TeeBody::new_with_limit(body, sem, metrics, max_wire, move |resp_comp| {
             let req_comp = req_info.req_body.lock().unwrap().take();
             let latency_ms = req_info.started_at.elapsed().as_millis() as i64;
-            let Ok(_cas_permit) = cas_sem.try_acquire_owned() else {
-                drop(req_comp);
-                drop(resp_comp);
-                metrics_bg
-                    .cas_queue_drops
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let record = CaptureRecord {
-                    ts_ms: req_info.ts_ms,
-                    protocol: req_info.protocol.clone(),
-                    host: req_info.host.clone(),
-                    method: req_info.method.clone(),
-                    path: req_info.path.clone(),
-                    status,
-                    latency_ms,
-                    req_headers_json: req_info.req_headers_json.clone(),
-                    resp_headers_json,
-                    req_blob_hash: None,
-                    resp_blob_hash: None,
-                    req_size_bytes: 0,
-                    resp_size_bytes: 0,
-                    is_truncated: false,
-                    capture_state: CaptureState::Dropped,
-                    error_text: None,
-                };
-                storage.ingest().try_send_capture(
-                    record,
-                    req_info.req_mime.clone(),
-                    req_info.req_encoding.clone(),
-                    resp_mime,
-                    resp_encoding,
-                    256,
-                );
-                return;
-            };
-            let storage_bg = storage.clone();
-            let req_headers_json = req_info.req_headers_json.clone();
-            let protocol = req_info.protocol.clone();
-            let host = req_info.host.clone();
-            let method = req_info.method.clone();
-            let path = req_info.path.clone();
-            let req_mime = req_info.req_mime.clone();
-            let req_encoding = req_info.req_encoding.clone();
-            let ts_ms = req_info.ts_ms;
-            let cas_worker_sem_bg = cas_worker_sem.clone();
-            tokio::spawn(async move {
-                let Ok(_worker_permit) = cas_worker_sem_bg.acquire_owned().await else {
-                    drop(_cas_permit);
-                    return;
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _cas_guard = _cas_permit;
-                    let _worker_guard = _worker_permit;
-                    let (req_hash, req_trunc, req_len, req_dropped, req_failed) =
-                        persist_completion_blocking(&storage_bg, req_comp);
-                    let (resp_hash, resp_trunc, resp_len, resp_dropped, resp_failed) =
-                        persist_completion_blocking(&storage_bg, Some(resp_comp));
-
-                    let capture_state = if req_failed || resp_failed {
-                        CaptureState::Failed
-                    } else if req_dropped || resp_dropped {
-                        CaptureState::Dropped
-                    } else if req_trunc || resp_trunc {
-                        CaptureState::Truncated
-                    } else {
-                        CaptureState::Complete
-                    };
-
-                    let record = CaptureRecord {
-                        ts_ms,
-                        protocol,
-                        host,
-                        method,
-                        path,
-                        status,
-                        latency_ms,
-                        req_headers_json,
-                        resp_headers_json,
-                        req_blob_hash: req_hash,
-                        resp_blob_hash: resp_hash,
-                        req_size_bytes: req_len,
-                        resp_size_bytes: resp_len,
-                        is_truncated: req_trunc || resp_trunc,
-                        capture_state,
-                        error_text: None,
-                    };
-                    storage_bg.ingest().try_send_capture(
-                        record,
-                        req_mime,
-                        req_encoding,
-                        resp_mime,
-                        resp_encoding,
-                        req_len + resp_len + 256,
-                    );
-                })
-                .await;
+            persistence.try_submit(PersistenceJob {
+                req_comp,
+                resp_comp,
+                ts_ms: req_info.ts_ms,
+                latency_ms,
+                protocol: req_info.protocol,
+                host: req_info.host,
+                method: req_info.method,
+                path: req_info.path,
+                status,
+                req_headers_json: req_info.req_headers_json,
+                resp_headers_json,
+                req_mime: req_info.req_mime,
+                req_encoding: req_info.req_encoding,
+                resp_mime,
+                resp_encoding,
             });
         });
         Response::from_parts(parts, tee.into_hudsucker_body())
@@ -685,8 +598,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let tls_cfg = build_tls_client_config(handler.config.insecure_upstream_tls);
-    let allow_private =
-        handler.config.allow_loopback_upstream || !handler.config.allow_remote;
+    let allow_private = handler.config.allow_loopback_upstream || !handler.config.allow_remote;
     let mut http_conn = HttpConnector::new_with_resolver(PolicyResolver {
         allow_private_and_loopback: allow_private,
     });

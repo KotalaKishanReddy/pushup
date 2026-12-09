@@ -13,11 +13,17 @@ use pushup::daemon::auth::{random_hex, AuthState};
 use pushup::export::{BodyMode, ExportConfig, ExportSource, ParquetExporter};
 use pushup::fuzzer::{ReplayClient, GLOBAL_FUZZER_CONCURRENCY};
 use pushup::proxy::ca::PushupCa;
-use pushup::proxy::{start_proxy_server_with_shutdown, ProxyConfig, PushupHttpHandler};
+use pushup::proxy::{
+    start_proxy_server_with_shutdown, PersistenceConfig, ProxyConfig, PushupHttpHandler,
+};
 use pushup::storage::{CaptureMode, StorageEngine};
 
 #[derive(Parser)]
-#[command(name = "pushup", version = "1.1.0", about = "Low-memory Rust web/API security proxy & fuzzer")]
+#[command(
+    name = "pushup",
+    version = "1.1.0",
+    about = "Low-memory Rust web/API security proxy & fuzzer"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -171,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (auth, bootstrap) = AuthState::init(&dir, ui_port)?;
 
             let instance_id = random_hex(12)?;
-            let handler = PushupHttpHandler::new(
+            let handler = PushupHttpHandler::new_with_persistence(
                 ProxyConfig {
                     proxy_port,
                     ui_port,
@@ -182,7 +188,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 },
                 storage.clone(),
                 ws_tx.clone(),
-            );
+                PersistenceConfig::for_mode(mode),
+            )
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
             let storage_for_shutdown = storage.clone();
             let fuzz_cancels = Arc::new(Mutex::new(HashMap::new()));
@@ -238,11 +246,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let _ = proxy_rx.wait_for(|v| *v).await;
             });
             let listener = tokio::net::TcpListener::bind(ui_addr).await?;
-            let ui_fut = axum::serve(listener, build_router(state)).with_graceful_shutdown(
-                async move {
+            let ui_fut =
+                axum::serve(listener, build_router(state)).with_graceful_shutdown(async move {
                     let _ = ui_rx.wait_for(|v| *v).await;
-                },
-            );
+                });
 
             let (proxy_res, ui_res) = tokio::join!(proxy_fut, ui_fut);
             fuzz_tracker_for_shutdown
@@ -299,8 +306,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
-            let cutoff_ms = pushup::storage::gc::current_time_ms()
-                - (keep_days as i64) * 24 * 60 * 60 * 1000;
+            let cutoff_ms =
+                pushup::storage::gc::current_time_ms() - (keep_days as i64) * 24 * 60 * 60 * 1000;
             let conn = rusqlite::Connection::open(dir.join("pushup.db"))?;
             let deleted = conn.execute(
                 "DELETE FROM requests WHERE ts_ms < ?1",
@@ -336,7 +343,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let dir = resolve_data_dir(data_dir);
             pushup::daemon::mcp::run_mcp_stdio(&dir, allow_active, insecure)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    e.to_string().into()
+                })?;
         }
     }
     Ok(())

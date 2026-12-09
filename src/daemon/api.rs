@@ -91,18 +91,30 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/api/auth/session", get(get_auth_session).post(post_auth_session))
+        .route(
+            "/api/auth/session",
+            get(get_auth_session).post(post_auth_session),
+        )
         .route("/api/auth/ws-ticket", post(post_ws_ticket))
         .route("/api/history", get(get_history).delete(delete_history))
-        .route("/api/history/{id}", get(get_history_detail).delete(delete_history_item))
+        .route(
+            "/api/history/{id}",
+            get(get_history_detail).delete(delete_history_item),
+        )
         .route("/api/replay", post(post_replay))
         .route("/api/fuzzer/runs", post(post_fuzzer_run))
-        .route("/api/fuzzer/runs/{id}", get(get_fuzzer_run).delete(delete_fuzzer_run))
+        .route(
+            "/api/fuzzer/runs/{id}",
+            get(get_fuzzer_run).delete(delete_fuzzer_run),
+        )
         .route("/api/fuzzer/runs/{id}/cancel", post(post_fuzzer_cancel))
         .route("/api/fuzzer/runs/{id}/pause", post(post_fuzzer_pause))
         .route("/api/fuzzer/runs/{id}/resume", post(post_fuzzer_resume))
         .route("/api/scope", get(get_scope).put(put_scope))
-        .route("/api/match-replace", get(get_match_replace).put(put_match_replace))
+        .route(
+            "/api/match-replace",
+            get(get_match_replace).put(put_match_replace),
+        )
         .route("/api/intercept", get(get_intercept))
         .route("/api/intercept/config", put(put_intercept_config))
         .route("/api/intercept/{id}/forward", post(post_intercept_forward))
@@ -161,7 +173,11 @@ async fn post_ws_ticket(State(st): State<AppState>, headers: HeaderMap) -> Respo
         return code.into_response();
     }
     match st.auth.issue_ws_ticket().await {
-        Some(ticket) => (StatusCode::OK, Json(serde_json::json!({ "ticket": ticket }))).into_response(),
+        Some(ticket) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ticket": ticket })),
+        )
+            .into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -499,7 +515,8 @@ async fn post_replay(
     let Ok(raw) = b64_decode(&body.raw_request_b64) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Err(resp) = check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
+    if let Err(resp) =
+        check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
     {
         return resp;
     }
@@ -511,7 +528,11 @@ async fn post_replay(
             "body_b64": b64_encode(&resp.body),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -545,7 +566,8 @@ async fn post_fuzzer_run(
         )
             .into_response();
     };
-    if let Err(resp) = check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
+    if let Err(resp) =
+        check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
     {
         return resp;
     }
@@ -571,9 +593,7 @@ async fn post_fuzzer_run(
             .into_response();
     }
     let invalid_lists = match body.mode {
-        AttackMode::Sniper => {
-            body.wordlists.is_empty() || body.wordlists[0].is_empty()
-        }
+        AttackMode::Sniper => body.wordlists.is_empty() || body.wordlists[0].is_empty(),
         AttackMode::Pitchfork | AttackMode::ClusterBomb => {
             body.wordlists.len() != num_markers || body.wordlists.iter().any(Vec::is_empty)
         }
@@ -638,7 +658,11 @@ async fn post_fuzzer_run(
         pauses.lock().await.remove(&run_id);
     });
 
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "run_id": run_id }))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "run_id": run_id })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -704,10 +728,10 @@ async fn get_fuzzer_run(
     });
 
     match res {
-        Ok((run, attempts, next_cursor)) => {
-            Json(serde_json::json!({ "run": run, "attempts": attempts, "next_cursor": next_cursor }))
-                .into_response()
-        }
+        Ok((run, attempts, next_cursor)) => Json(
+            serde_json::json!({ "run": run, "attempts": attempts, "next_cursor": next_cursor }),
+        )
+        .into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -999,14 +1023,39 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
     let db_size_bytes = std::fs::metadata(st.storage.db_path())
         .map(|m| m.len())
         .unwrap_or(0);
+    let tm = &st.proxy_handler.tee_metrics;
+    let im = st.storage.ingest().metrics();
     Json(serde_json::json!({
-        "tee_drops": st.proxy_handler.tee_metrics.tee_drops.load(Ordering::Relaxed),
-        "cas_queue_drops": st.proxy_handler.tee_metrics.cas_queue_drops.load(Ordering::Relaxed),
-        "tee_truncations": st.proxy_handler.tee_metrics.tee_truncations.load(Ordering::Relaxed),
-        "ingest_drops": st.storage.ingest().metrics().ingest_drops.load(Ordering::Relaxed),
-        "ingest_commit_errors": st.storage.ingest().metrics().ingest_commit_errors.load(Ordering::Relaxed),
-        "fts_shed_count": st.storage.ingest().metrics().fts_shed_count.load(Ordering::Relaxed),
+        // Legacy fields preserved for backwards compatibility
+        "tee_drops": tm.tee_drops.load(Ordering::Relaxed),
+        "cas_queue_drops": tm.cas_queue_drops.load(Ordering::Relaxed),
+        "tee_truncations": tm.tee_truncations.load(Ordering::Relaxed),
+        "ingest_drops": im.ingest_drops.load(Ordering::Relaxed),
+        "ingest_commit_errors": im.ingest_commit_errors.load(Ordering::Relaxed),
+        "fts_shed_count": im.fts_shed_count.load(Ordering::Relaxed),
         "db_size_bytes": db_size_bytes,
+
+        // Granular capture & persistence metrics (R05)
+        "captures_started": tm.captures_started.load(Ordering::Relaxed),
+        "captures_accepted": tm.captures_accepted.load(Ordering::Relaxed),
+        "captures_completed": tm.captures_completed.load(Ordering::Relaxed),
+        "captures_failed": tm.captures_failed.load(Ordering::Relaxed),
+        "captures_truncated": tm.captures_truncated.load(Ordering::Relaxed),
+        "capture_memory_rejections": tm.capture_memory_rejections.load(Ordering::Relaxed),
+        "persistence_queue_rejections": tm.persistence_queue_rejections.load(Ordering::Relaxed),
+        "stream_aborts": tm.stream_aborts.load(Ordering::Relaxed),
+        "persistence_queue_depth": tm.persistence_queue_depth.load(Ordering::Relaxed),
+        "persistence_queue_high_watermark": tm.persistence_queue_high_watermark.load(Ordering::Relaxed),
+        "persistence_workers_active": tm.persistence_workers_active.load(Ordering::Relaxed),
+        "cas_write_errors": tm.cas_write_errors.load(Ordering::Relaxed),
+        "cas_compression_errors": tm.cas_compression_errors.load(Ordering::Relaxed),
+        "database_commit_errors": tm.database_commit_errors.load(Ordering::Relaxed),
+        "persistence_duration_ms_total": tm.persistence_duration_ms_total.load(Ordering::Relaxed),
+        "database_commit_duration_ms_total": tm.database_commit_duration_ms_total.load(Ordering::Relaxed),
+        "shutdown_drain_duration_ms": tm.shutdown_drain_duration_ms.load(Ordering::Relaxed),
+        "capture_memory_bytes": tm.capture_memory_bytes.load(Ordering::Relaxed),
+        "capture_memory_high_watermark": tm.capture_memory_high_watermark.load(Ordering::Relaxed),
+        "ingest_queued_bytes": im.queued_bytes.load(Ordering::Relaxed),
     }))
     .into_response()
 }

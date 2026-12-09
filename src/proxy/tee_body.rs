@@ -13,12 +13,63 @@ pub const GLOBAL_CAPTURE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum uncompressed wire capture per message (10 MiB).
 pub const MAX_WIRE_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Shared metrics for `TeeBody` capture.
+/// Shared metrics for `TeeBody` capture and persistence diagnostics.
 #[derive(Debug, Default)]
 pub struct TeeMetrics {
+    // Legacy counters preserved for API compatibility
     pub tee_drops: AtomicU64,
     pub cas_queue_drops: AtomicU64,
     pub tee_truncations: AtomicU64,
+
+    // Granular lifecycle counters (R05)
+    pub captures_started: AtomicU64,
+    pub captures_accepted: AtomicU64,
+    pub captures_completed: AtomicU64,
+    pub captures_failed: AtomicU64,
+    pub captures_truncated: AtomicU64,
+
+    // Rejection / abort breakdown
+    pub capture_memory_rejections: AtomicU64,
+    pub persistence_queue_rejections: AtomicU64,
+    pub stream_aborts: AtomicU64,
+
+    // Queue & worker gauges / watermarks
+    pub persistence_queue_depth: AtomicU64,
+    pub persistence_queue_high_watermark: AtomicU64,
+    pub persistence_workers_active: AtomicU64,
+
+    // Error breakdown
+    pub cas_write_errors: AtomicU64,
+    pub cas_compression_errors: AtomicU64,
+    pub database_commit_errors: AtomicU64,
+
+    // Duration accumulators (milliseconds)
+    pub persistence_duration_ms_total: AtomicU64,
+    pub database_commit_duration_ms_total: AtomicU64,
+    pub shutdown_drain_duration_ms: AtomicU64,
+
+    // Capture memory gauges
+    pub capture_memory_bytes: AtomicU64,
+    pub capture_memory_high_watermark: AtomicU64,
+}
+
+impl TeeMetrics {
+    /// Records a byte reservation in `capture_memory_bytes` and updates `capture_memory_high_watermark`.
+    pub fn record_memory_acquire(&self, bytes: usize) {
+        let prev = self
+            .capture_memory_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.capture_memory_high_watermark
+            .fetch_max(prev + bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Releases a byte reservation from `capture_memory_bytes`.
+    pub fn record_memory_release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.capture_memory_bytes
+                .fetch_sub(bytes as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Completed capture payload produced when a `TeeBody` reaches EOF.
@@ -35,17 +86,32 @@ pub struct TeeCompletion {
     pub is_truncated: bool,
     pub stream_error: bool,
     pub permits: Vec<OwnedSemaphorePermit>,
+    reserved_bytes: usize,
+    metrics: Option<Arc<TeeMetrics>>,
+}
+
+impl Drop for TeeCompletion {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            if let Some(m) = &self.metrics {
+                m.record_memory_release(self.reserved_bytes);
+            }
+            self.reserved_bytes = 0;
+        }
+    }
 }
 
 /// Non-blocking `http_body::Body` adapter that tees `Frame::Data` into a semaphore-bounded
 /// buffer while forwarding `Frame::Data` and `Frame::Trailers` downstream immediately.
-/// CAS Zstd compression and file I/O are offloaded to `spawn_blocking` after completion.
+/// CAS Zstd compression and file I/O are offloaded to bounded persistence workers after completion.
 pub struct TeeBody<B: HttpBody> {
     inner: B,
     semaphore: Arc<Semaphore>,
     metrics: Arc<TeeMetrics>,
+    max_wire_capture_bytes: usize,
     buf: Vec<u8>,
     permits: Vec<OwnedSemaphorePermit>,
+    reserved_bytes: usize,
     is_truncated: bool,
     capture_dropped: bool,
     stream_error: bool,
@@ -63,12 +129,33 @@ impl<B: HttpBody> TeeBody<B> {
     where
         F: FnOnce(TeeCompletion) + Send + Sync + 'static,
     {
+        Self::new_with_limit(
+            inner,
+            semaphore,
+            metrics,
+            MAX_WIRE_CAPTURE_BYTES,
+            on_complete,
+        )
+    }
+
+    pub fn new_with_limit<F>(
+        inner: B,
+        semaphore: Arc<Semaphore>,
+        metrics: Arc<TeeMetrics>,
+        max_wire_capture_bytes: usize,
+        on_complete: F,
+    ) -> Self
+    where
+        F: FnOnce(TeeCompletion) + Send + Sync + 'static,
+    {
         Self {
             inner,
             semaphore,
             metrics,
+            max_wire_capture_bytes,
             buf: Vec::new(),
             permits: Vec::new(),
+            reserved_bytes: 0,
             is_truncated: false,
             capture_dropped: false,
             stream_error: false,
@@ -90,7 +177,7 @@ impl<B: HttpBody> TeeBody<B> {
             return;
         }
 
-        let remaining = MAX_WIRE_CAPTURE_BYTES.saturating_sub(self.buf.len());
+        let remaining = self.max_wire_capture_bytes.saturating_sub(self.buf.len());
         if remaining == 0 {
             self.mark_truncated();
             return;
@@ -109,11 +196,17 @@ impl<B: HttpBody> TeeBody<B> {
         {
             Ok(permit) => {
                 self.permits.push(permit);
+                self.reserved_bytes += slice.len();
+                self.metrics.record_memory_acquire(slice.len());
                 self.buf.extend_from_slice(slice);
             }
             Err(_) => {
-                // Global 48 MB semaphore exhausted: drop capture without stalling HTTP stream.
-                self.drop_capture();
+                // Global capture memory semaphore exhausted: drop capture without stalling HTTP stream.
+                self.metrics
+                    .capture_memory_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.tee_drops.fetch_add(1, Ordering::Relaxed);
+                self.discard_buffer();
             }
         }
     }
@@ -122,15 +215,21 @@ impl<B: HttpBody> TeeBody<B> {
         if !self.is_truncated {
             self.is_truncated = true;
             self.metrics.tee_truncations.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .captures_truncated
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn drop_capture(&mut self) {
+    fn discard_buffer(&mut self) {
         self.capture_dropped = true;
         self.buf.clear();
         self.buf.shrink_to_fit();
         self.permits.clear();
-        self.metrics.tee_drops.fetch_add(1, Ordering::Relaxed);
+        if self.reserved_bytes > 0 {
+            self.metrics.record_memory_release(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
     }
 
     fn finish(&mut self) {
@@ -144,6 +243,7 @@ impl<B: HttpBody> TeeBody<B> {
             CapturedPayload::Inline(std::mem::take(&mut self.buf))
         };
         let permits = std::mem::take(&mut self.permits);
+        let reserved_bytes = std::mem::take(&mut self.reserved_bytes);
 
         if let Some(cb) = self.on_complete.take() {
             cb(TeeCompletion {
@@ -151,6 +251,8 @@ impl<B: HttpBody> TeeBody<B> {
                 is_truncated: self.is_truncated,
                 stream_error: self.stream_error,
                 permits,
+                reserved_bytes,
+                metrics: Some(self.metrics.clone()),
             });
         }
     }
@@ -184,7 +286,8 @@ where
             }
             Poll::Ready(Some(Err(e))) => {
                 self.stream_error = true;
-                self.drop_capture();
+                self.metrics.stream_aborts.fetch_add(1, Ordering::Relaxed);
+                self.discard_buffer();
                 self.finish();
                 Poll::Ready(Some(Err(e)))
             }
@@ -205,7 +308,8 @@ impl<B: HttpBody> Drop for TeeBody<B> {
         if !self.finished {
             if !self.inner.is_end_stream() {
                 self.stream_error = true;
-                self.drop_capture();
+                self.metrics.stream_aborts.fetch_add(1, Ordering::Relaxed);
+                self.discard_buffer();
             }
             self.finish();
         }
@@ -246,7 +350,7 @@ mod tests {
 
         let comp = result.lock().unwrap().take().unwrap();
         assert!(comp.is_truncated);
-        match comp.payload {
+        match &comp.payload {
             CapturedPayload::Inline(buf) => assert_eq!(buf.len(), MAX_WIRE_CAPTURE_BYTES),
             other => panic!("expected Inline, got {other:?}"),
         }
@@ -259,9 +363,8 @@ mod tests {
         let result = Arc::new(Mutex::new(None));
         let result_clone = result.clone();
 
-        let inner = BoxBody::new(
-            Full::new(Bytes::from(vec![b'a'; 1024])).map_err(|never| match never {}),
-        );
+        let inner =
+            BoxBody::new(Full::new(Bytes::from(vec![b'a'; 1024])).map_err(|never| match never {}));
         let tee = TeeBody::new(inner, sem, metrics.clone(), move |comp| {
             *result_clone.lock().unwrap() = Some(comp);
         });
@@ -279,18 +382,14 @@ mod tests {
         let result = Arc::new(Mutex::new(None));
         let result_clone = result.clone();
 
-        let inner = BoxBody::new(
-            Full::new(Bytes::from(vec![b'z'; 4096])).map_err(|never| match never {}),
-        );
+        let inner =
+            BoxBody::new(Full::new(Bytes::from(vec![b'z'; 4096])).map_err(|never| match never {}));
         let tee = TeeBody::new(inner, sem.clone(), metrics, move |comp| {
             *result_clone.lock().unwrap() = Some(comp);
         });
         let _ = tee.collect().await.unwrap();
 
-        assert_eq!(
-            sem.available_permits(),
-            GLOBAL_CAPTURE_BUDGET_BYTES - 4096
-        );
+        assert_eq!(sem.available_permits(), GLOBAL_CAPTURE_BUDGET_BYTES - 4096);
         drop(result.lock().unwrap().take());
         assert_eq!(sem.available_permits(), GLOBAL_CAPTURE_BUDGET_BYTES);
     }
