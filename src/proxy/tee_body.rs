@@ -25,6 +25,7 @@ pub struct TeeMetrics {
     pub captures_started: AtomicU64,
     pub captures_accepted: AtomicU64,
     pub captures_completed: AtomicU64,
+    pub captures_dropped: AtomicU64,
     pub captures_failed: AtomicU64,
     pub captures_truncated: AtomicU64,
 

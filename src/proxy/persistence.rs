@@ -11,8 +11,10 @@ use super::tee_body::{
     CapturedPayload, TeeCompletion, TeeMetrics, GLOBAL_CAPTURE_BUDGET_BYTES, MAX_WIRE_CAPTURE_BYTES,
 };
 
-/// Default maximum queued CAS persistence jobs awaiting worker execution.
-pub const CAS_PERSIST_CONCURRENCY: usize = 4096;
+/// Default bounded queue capacity for pending persistence jobs awaiting worker execution.
+pub const DEFAULT_PERSISTENCE_QUEUE_CAPACITY: usize = 4096;
+/// Legacy compatibility alias for `DEFAULT_PERSISTENCE_QUEUE_CAPACITY` (bounds queued jobs, not execution concurrency).
+pub const CAS_PERSIST_CONCURRENCY: usize = DEFAULT_PERSISTENCE_QUEUE_CAPACITY;
 /// Default number of dedicated CAS persistence worker threads.
 pub const CAS_PERSIST_WORKERS: usize = 16;
 
@@ -268,7 +270,16 @@ impl PersistencePipeline {
         if count_as_queue_drop {
             self.metrics.cas_queue_drops.fetch_add(1, Ordering::Relaxed);
         }
-        self.metrics.captures_failed.fetch_add(1, Ordering::Relaxed);
+        match state {
+            CaptureState::Dropped => {
+                self.metrics
+                    .captures_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.metrics.captures_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         let record = CaptureRecord {
             ts_ms: job.ts_ms,
@@ -560,13 +571,17 @@ fn worker_loop(
             .fetch_add(db_start.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         match db_res {
-            Ok(()) => {
-                if capture_state == CaptureState::Failed {
+            Ok(()) => match capture_state {
+                CaptureState::Failed => {
                     metrics.captures_failed.fetch_add(1, Ordering::Relaxed);
-                } else {
+                }
+                CaptureState::Dropped => {
+                    metrics.captures_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                CaptureState::Complete | CaptureState::Truncated => {
                     metrics.captures_completed.fetch_add(1, Ordering::Relaxed);
                 }
-            }
+            },
             Err(_) => {
                 metrics
                     .database_commit_errors

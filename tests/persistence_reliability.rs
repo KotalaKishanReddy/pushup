@@ -442,6 +442,15 @@ async fn queue_saturation_records_dropped_state_and_explicit_reason() {
     let mut submitted = 0usize;
     let mut rejected = 0usize;
     for i in 0..32usize {
+        let req_slot = Arc::new(std::sync::Mutex::new(None));
+        let req_slot_cb = req_slot.clone();
+        let req_body = Full::new(Bytes::new()).map_err(|never| match never {});
+        let req_tee = TeeBody::new(req_body, tee_sem.clone(), metrics.clone(), move |comp| {
+            *req_slot_cb.lock().unwrap() = Some(comp);
+        });
+        let _ = req_tee.collect().await.unwrap();
+        let req_comp = req_slot.lock().unwrap().take();
+
         let slot = Arc::new(std::sync::Mutex::new(None));
         let slot_cb = slot.clone();
         let body = Full::new(Bytes::from(format!(
@@ -455,7 +464,7 @@ async fn queue_saturation_records_dropped_state_and_explicit_reason() {
         let _ = tee.collect().await.unwrap();
         let resp_comp = slot.lock().unwrap().take().unwrap();
         let ok = pipeline.try_submit(PersistenceJob {
-            req_comp: None,
+            req_comp,
             resp_comp,
             ts_ms: 1_700_000_000_000 + i as i64,
             latency_ms: 1,
@@ -492,6 +501,14 @@ async fn queue_saturation_records_dropped_state_and_explicit_reason() {
     assert_eq!(
         metrics.persistence_queue_rejections.load(Ordering::Relaxed),
         rejected as u64
+    );
+    assert_eq!(
+        metrics.captures_dropped.load(Ordering::Relaxed),
+        rejected as u64
+    );
+    assert_eq!(
+        metrics.captures_completed.load(Ordering::Relaxed),
+        submitted as u64
     );
 
     let dropped_db: i64 = storage

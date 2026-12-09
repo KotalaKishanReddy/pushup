@@ -1039,6 +1039,7 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
         "captures_started": tm.captures_started.load(Ordering::Relaxed),
         "captures_accepted": tm.captures_accepted.load(Ordering::Relaxed),
         "captures_completed": tm.captures_completed.load(Ordering::Relaxed),
+        "captures_dropped": tm.captures_dropped.load(Ordering::Relaxed),
         "captures_failed": tm.captures_failed.load(Ordering::Relaxed),
         "captures_truncated": tm.captures_truncated.load(Ordering::Relaxed),
         "capture_memory_rejections": tm.capture_memory_rejections.load(Ordering::Relaxed),
