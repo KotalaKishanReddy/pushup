@@ -17,6 +17,38 @@ pub struct CasStore {
     tmp_dir: PathBuf,
 }
 
+/// Error returned by `CasStore::store_bytes_detailed`, distinguishing compression vs filesystem I/O failures.
+#[derive(Debug)]
+pub enum CasStoreError {
+    Compression(io::Error),
+    Write(io::Error),
+}
+
+impl std::fmt::Display for CasStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compression(e) => write!(f, "CAS compression error: {e}"),
+            Self::Write(e) => write!(f, "CAS write error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CasStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Compression(e) | Self::Write(e) => Some(e),
+        }
+    }
+}
+
+impl From<CasStoreError> for io::Error {
+    fn from(err: CasStoreError) -> Self {
+        match err {
+            CasStoreError::Compression(e) | CasStoreError::Write(e) => e,
+        }
+    }
+}
+
 impl CasStore {
     /// Initializes the CAS directory tree (`cas/` and `cas/tmp/`).
     pub fn open(data_dir: &Path) -> io::Result<Self> {
@@ -49,26 +81,67 @@ impl CasStore {
     /// Hashes, compresses, and atomically stores `raw` bytes if not already present.
     /// Returns `(blake3_hex, uncompressed_len)`.
     pub fn store_bytes(&self, raw: &[u8]) -> io::Result<(String, usize)> {
+        self.store_bytes_detailed(raw, false)
+            .map_err(io::Error::from)
+    }
+
+    /// Hashes, compresses, and atomically stores `raw` bytes with optional `sync_all()` durability
+    /// and detailed error classification (`Compression` vs `Write`).
+    pub fn store_bytes_detailed(
+        &self,
+        raw: &[u8],
+        durable_sync: bool,
+    ) -> Result<(String, usize), CasStoreError> {
+        let mut compressor =
+            zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(CasStoreError::Compression)?;
+        let mut scratch = Vec::new();
+        self.store_bytes_with_compressor(raw, durable_sync, &mut compressor, &mut scratch)
+    }
+
+    /// Hashes, compresses using a caller-owned reusable `zstd::bulk::Compressor` and `scratch`
+    /// buffer, and atomically stores `raw` bytes if not already present.
+    pub fn store_bytes_with_compressor(
+        &self,
+        raw: &[u8],
+        durable_sync: bool,
+        compressor: &mut zstd::bulk::Compressor<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(String, usize), CasStoreError> {
         let hash_hex = blake3::hash(raw).to_hex().to_string();
-        let dest = self.blob_path(&hash_hex)?;
+        let dest = self.blob_path(&hash_hex).map_err(CasStoreError::Write)?;
         if dest.exists() {
             touch_blob(&dest);
             return Ok((hash_hex, raw.len()));
         }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(CasStoreError::Write)?;
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.tmp_dir)?;
-        let compressed = zstd::stream::encode_all(raw, ZSTD_LEVEL)?;
-        tmp.write_all(&compressed)?;
-        tmp.flush()?;
+        let bound = zstd::zstd_safe::compress_bound(raw.len());
+        if scratch.len() < bound {
+            scratch.resize(bound, 0);
+        }
+        let compressed_len = compressor
+            .compress_to_buffer(raw, scratch)
+            .map_err(CasStoreError::Compression)?;
+
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(&self.tmp_dir).map_err(CasStoreError::Write)?;
+        tmp.write_all(&scratch[..compressed_len])
+            .map_err(CasStoreError::Write)?;
+        if durable_sync {
+            tmp.as_file().sync_all().map_err(CasStoreError::Write)?;
+        }
+        // Prevent a single large payload from pinning megabytes in a worker's scratch buffer.
+        if scratch.capacity() > 256 * 1024 {
+            *scratch = Vec::with_capacity(64 * 1024);
+        }
         match tmp.persist(&dest) {
             Ok(_) => Ok((hash_hex, raw.len())),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
                 touch_blob(&dest);
                 Ok((hash_hex, raw.len()))
             }
-            Err(e) => Err(e.error),
+            Err(e) => Err(CasStoreError::Write(e.error)),
         }
     }
 
@@ -164,7 +237,12 @@ pub fn is_indexable_mime(content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return false;
     };
-    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     mime.starts_with("text/")
         || mime == "application/json"
         || mime == "application/xml"
@@ -199,7 +277,9 @@ pub fn extract_indexable_text(
             Ok(take_len)
         }
         "gzip" | "x-gzip" => GzDecoder::new(raw).take(limit).read_to_end(&mut decoded),
-        "br" => BrotliDecoder::new(raw, 4096).take(limit).read_to_end(&mut decoded),
+        "br" => BrotliDecoder::new(raw, 4096)
+            .take(limit)
+            .read_to_end(&mut decoded),
         "zstd" => match zstd::stream::Decoder::new(raw) {
             Ok(dec) => dec.take(limit).read_to_end(&mut decoded),
             Err(e) => Err(e),
@@ -265,9 +345,12 @@ mod tests {
         gz.write_all(text.as_bytes()).unwrap();
         let compressed = gz.finish().unwrap();
 
-        let extracted =
-            extract_indexable_text(&compressed, Some("gzip"), Some("application/json; charset=utf-8"))
-                .unwrap();
+        let extracted = extract_indexable_text(
+            &compressed,
+            Some("gzip"),
+            Some("application/json; charset=utf-8"),
+        )
+        .unwrap();
         assert!(extracted.len() <= MAX_INDEX_TEXT_BYTES);
         assert!(extracted.ends_with('é'));
 

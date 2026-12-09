@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::cas::{extract_indexable_text, is_indexable_mime, CasStore};
 use super::{
@@ -32,6 +32,7 @@ pub enum WriteCmd {
         resp_mime: Option<String>,
         resp_encoding: Option<String>,
         approx_bytes: usize,
+        ack: Option<oneshot::Sender<Result<(), String>>>,
     },
     FuzzBatch {
         attempts: Vec<FuzzAttemptRecord>,
@@ -99,6 +100,7 @@ impl IngestHandle {
             resp_mime,
             resp_encoding,
             approx_bytes,
+            ack: None,
         }) {
             Ok(()) => true,
             Err(_) => {
@@ -133,6 +135,7 @@ impl IngestHandle {
                 resp_mime,
                 resp_encoding,
                 approx_bytes,
+                ack: None,
             })
             .await
             .is_err()
@@ -146,8 +149,50 @@ impl IngestHandle {
         true
     }
 
+    /// Blocking backpressure-aware submission for persistence worker threads that awaits
+    /// durable SQLite transaction commit and propagates any write/commit error.
+    pub fn send_capture_ack_blocking(
+        &self,
+        record: CaptureRecord,
+        req_mime: Option<String>,
+        req_encoding: Option<String>,
+        resp_mime: Option<String>,
+        resp_encoding: Option<String>,
+        approx_bytes: usize,
+    ) -> Result<(), String> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.metrics
+            .queued_bytes
+            .fetch_add(approx_bytes as u64, Ordering::Relaxed);
+        if self
+            .tx
+            .blocking_send(WriteCmd::Capture {
+                record: Box::new(record),
+                req_mime,
+                req_encoding,
+                resp_mime,
+                resp_encoding,
+                approx_bytes,
+                ack: Some(ack_tx),
+            })
+            .is_err()
+        {
+            self.metrics
+                .queued_bytes
+                .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
+            self.metrics.ingest_drops.fetch_add(1, Ordering::Relaxed);
+            return Err("ingest channel closed".to_owned());
+        }
+        ack_rx
+            .blocking_recv()
+            .map_err(|_| "writer dropped capture ack".to_owned())?
+    }
+
     /// Async backpressure-aware submission for fuzzer attempt batches that awaits durable SQLite commit.
-    pub async fn send_fuzz_batch_ack(&self, batch: Vec<FuzzAttemptRecord>) -> Result<usize, String> {
+    pub async fn send_fuzz_batch_ack(
+        &self,
+        batch: Vec<FuzzAttemptRecord>,
+    ) -> Result<usize, String> {
         if batch.is_empty() {
             return Ok(0);
         }
@@ -170,7 +215,8 @@ impl IngestHandle {
             })
             .await
             .map_err(|_| "ingest channel closed".to_owned())?;
-        rx.await.map_err(|_| "writer dropped batch ack".to_owned())?
+        rx.await
+            .map_err(|_| "writer dropped batch ack".to_owned())?
     }
 
     /// Persists the full `scope_rules` list via the single-writer actor.
@@ -226,52 +272,77 @@ impl IngestHandle {
     }
 }
 
+/// Runtime handles for the ingestion actor and its background FTS5 worker.
+pub struct IngestRuntime {
+    pub handle: IngestHandle,
+    pub writer_thread: JoinHandle<()>,
+    pub fts_shutdown_tx: watch::Sender<bool>,
+    pub fts_task: Option<tokio::task::JoinHandle<()>>,
+}
+
 /// Spawns the single-writer SQLite actor thread and the bounded 256-item FTS5 CPU worker.
 pub fn spawn_ingest_actor(
     db_path: std::path::PathBuf,
     cas: CasStore,
     ws_tx: Option<broadcast::Sender<String>>,
-) -> rusqlite::Result<(IngestHandle, JoinHandle<()>)> {
+) -> rusqlite::Result<IngestRuntime> {
     let conn = Connection::open(&db_path)?;
     configure_connection(&conn)?;
 
     let (tx, mut rx) = mpsc::channel::<WriteCmd>(INGEST_QUEUE_MAX_ITEMS);
     let (fts_tx, mut fts_rx) =
         mpsc::channel::<(String, Option<String>, Option<String>)>(FTS_WORKER_QUEUE_CAP);
+    let (fts_shutdown_tx, mut fts_shutdown_rx) = watch::channel(false);
     let metrics = Arc::new(IngestMetrics::default());
 
     let writer_tx_for_fts = tx.clone();
     let cas_for_fts = cas.clone();
     let metrics_for_fts = metrics.clone();
-    tokio::spawn(async move {
-        while let Some((blob_hash, encoding, mime)) = fts_rx.recv().await {
-            if !is_indexable_mime(mime.as_deref()) {
-                continue;
-            }
-            let cas_clone = cas_for_fts.clone();
-            let hash_clone = blob_hash.clone();
-            let extracted = tokio::task::spawn_blocking(move || {
-                let raw = cas_clone.read_bytes(&hash_clone).ok()?;
-                extract_indexable_text(&raw, encoding.as_deref(), mime.as_deref())
-            })
-            .await
-            .ok()
-            .flatten();
+    let fts_task = tokio::runtime::Handle::try_current().ok().map(|rt| {
+        rt.spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    res = fts_rx.recv() => match res {
+                        Some(v) => v,
+                        None => break,
+                    },
+                    _ = fts_shutdown_rx.changed() => {
+                        if *fts_shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let (blob_hash, encoding, mime) = item;
+                if !is_indexable_mime(mime.as_deref()) {
+                    continue;
+                }
+                let cas_clone = cas_for_fts.clone();
+                let hash_clone = blob_hash.clone();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    let raw = cas_clone.read_bytes(&hash_clone).ok()?;
+                    extract_indexable_text(&raw, encoding.as_deref(), mime.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
 
-            if let Some(body_text) = extracted {
-                if writer_tx_for_fts
-                    .try_send(WriteCmd::IndexBlobFts {
-                        blob_hash,
-                        body_text,
-                    })
-                    .is_err()
-                {
-                    metrics_for_fts
-                        .fts_shed_count
-                        .fetch_add(1, Ordering::Relaxed);
+                if let Some(body_text) = extracted {
+                    if writer_tx_for_fts
+                        .try_send(WriteCmd::IndexBlobFts {
+                            blob_hash,
+                            body_text,
+                        })
+                        .is_err()
+                    {
+                        metrics_for_fts
+                            .fts_shed_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
-        }
+        })
     });
 
     let metrics_for_writer = metrics.clone();
@@ -286,11 +357,19 @@ pub fn spawn_ingest_actor(
                     None => break,
                 };
                 if matches!(first, WriteCmd::Shutdown) {
-                    fail_pending_waiters(&mut batch, &metrics_for_writer, "ingest actor shutting down");
+                    fail_pending_waiters(
+                        &mut batch,
+                        &metrics_for_writer,
+                        "ingest actor shutting down",
+                    );
                     while let Ok(cmd) = rx.try_recv() {
                         batch.push(cmd);
                     }
-                    fail_pending_waiters(&mut batch, &metrics_for_writer, "ingest actor shutting down");
+                    fail_pending_waiters(
+                        &mut batch,
+                        &metrics_for_writer,
+                        "ingest actor shutting down",
+                    );
                     break;
                 }
                 batch.push(first);
@@ -341,14 +420,16 @@ pub fn spawn_ingest_actor(
         })
         .expect("failed to spawn sqlite writer thread");
 
-    Ok((
-        IngestHandle {
+    Ok(IngestRuntime {
+        handle: IngestHandle {
             tx,
             fts_tx,
             metrics,
         },
-        handle,
-    ))
+        writer_thread: handle,
+        fts_shutdown_tx,
+        fts_task,
+    })
 }
 
 fn subtract_queued_bytes(batch: &[WriteCmd], metrics: &IngestMetrics) {
@@ -365,6 +446,9 @@ fn fail_pending_waiters(batch: &mut Vec<WriteCmd>, metrics: &IngestMetrics, msg:
     subtract_queued_bytes(batch, metrics);
     for cmd in batch.drain(..) {
         match cmd {
+            WriteCmd::Capture { ack: Some(w), .. } => {
+                let _ = w.send(Err(msg.to_owned()));
+            }
             WriteCmd::Flush(w) => {
                 let _ = w.send(Err(msg.to_owned()));
             }
@@ -392,10 +476,15 @@ fn flush_batch(
     }
 
     type RuleWaiter = (oneshot::Sender<Result<(), String>>, Result<(), String>);
-    type FuzzWaiter = (oneshot::Sender<Result<usize, String>>, Result<usize, String>);
+    type FuzzWaiter = (
+        oneshot::Sender<Result<usize, String>>,
+        Result<usize, String>,
+    );
+    type CaptureWaiter = (oneshot::Sender<Result<(), String>>, Result<(), String>);
     let mut flush_waiters: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut rule_waiters: Vec<RuleWaiter> = Vec::new();
     let mut fuzz_waiters: Vec<FuzzWaiter> = Vec::new();
+    let mut capture_waiters: Vec<CaptureWaiter> = Vec::new();
     let mut pending_ws_events: Vec<CaptureSummary> = Vec::new();
     let mut pending_fts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut batch_write_error: Option<String> = None;
@@ -418,10 +507,12 @@ fn flush_batch(
                 resp_mime,
                 resp_encoding,
                 approx_bytes,
+                ack,
             } => {
                 metrics
                     .queued_bytes
                     .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
+                let mut record_err: Option<String> = None;
                 match tx.execute(
                     "INSERT INTO requests (
                         ts_ms, protocol, host, method, path, status, latency_ms,
@@ -447,21 +538,21 @@ fn flush_batch(
                 ) {
                     Ok(_) => {
                         let req_id = tx.last_insert_rowid();
-                        if tx
-                            .execute(
-                                "INSERT INTO requests_fts (rowid, host, path, req_headers, resp_headers)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                params![
-                                    req_id,
-                                    record.host,
-                                    record.path,
-                                    record.req_headers_json,
-                                    record.resp_headers_json.clone().unwrap_or_default(),
-                                ],
-                            )
-                            .is_err()
-                        {
+                        if let Err(e) = tx.execute(
+                            "INSERT INTO requests_fts (rowid, host, path, req_headers, resp_headers)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                req_id,
+                                record.host,
+                                record.path,
+                                record.req_headers_json,
+                                record.resp_headers_json.clone().unwrap_or_default(),
+                            ],
+                        ) {
                             metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                            let msg = e.to_string();
+                            batch_write_error.get_or_insert_with(|| msg.clone());
+                            record_err.get_or_insert(msg);
                         }
                         pending_ws_events.push(CaptureSummary {
                             id: req_id,
@@ -477,21 +568,43 @@ fn flush_batch(
                             error_text: record.error_text,
                             tags_json: "[]".to_owned(),
                         });
-                    }
-                    Err(_) => {
-                        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
 
-                if let Some(hash) = record.req_blob_hash {
-                    if register_blob(&tx, &hash, record.req_size_bytes, record.ts_ms, metrics) {
-                        pending_fts.push((hash, req_encoding, req_mime));
+                        if let Some(hash) = record.req_blob_hash {
+                            if register_blob(
+                                &tx,
+                                &hash,
+                                record.req_size_bytes,
+                                record.ts_ms,
+                                metrics,
+                            ) {
+                                pending_fts.push((hash, req_encoding, req_mime));
+                            }
+                        }
+                        if let Some(hash) = record.resp_blob_hash {
+                            if register_blob(
+                                &tx,
+                                &hash,
+                                record.resp_size_bytes,
+                                record.ts_ms,
+                                metrics,
+                            ) {
+                                pending_fts.push((hash, resp_encoding, resp_mime));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+                        let msg = e.to_string();
+                        batch_write_error.get_or_insert_with(|| msg.clone());
+                        record_err.get_or_insert(msg);
                     }
                 }
-                if let Some(hash) = record.resp_blob_hash {
-                    if register_blob(&tx, &hash, record.resp_size_bytes, record.ts_ms, metrics) {
-                        pending_fts.push((hash, resp_encoding, resp_mime));
-                    }
+                if let Some(reply) = ack {
+                    let res = match record_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                    capture_waiters.push((reply, res));
                 }
             }
             WriteCmd::FuzzBatch { attempts, reply } => {
@@ -626,6 +739,9 @@ fn flush_batch(
             for (reply, res) in fuzz_waiters {
                 let _ = reply.send(res);
             }
+            for (reply, res) in capture_waiters {
+                let _ = reply.send(res);
+            }
             for w in flush_waiters {
                 let _ = w.send(match &batch_write_error {
                     Some(err) => Err(err.clone()),
@@ -640,6 +756,9 @@ fn flush_batch(
                 let _ = reply.send(Err(msg.clone()));
             }
             for (reply, _) in fuzz_waiters {
+                let _ = reply.send(Err(msg.clone()));
+            }
+            for (reply, _) in capture_waiters {
                 let _ = reply.send(Err(msg.clone()));
             }
             for w in flush_waiters {

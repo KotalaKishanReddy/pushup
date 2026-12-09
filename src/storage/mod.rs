@@ -3,12 +3,13 @@ pub mod gc;
 pub mod ingest;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use self::cas::CasStore;
 use self::ingest::{spawn_ingest_actor, IngestHandle};
@@ -172,6 +173,9 @@ pub struct StorageEngine {
     ingest: IngestHandle,
     readers: Vec<Arc<Mutex<Connection>>>,
     _writer_thread: Mutex<Option<JoinHandle<()>>>,
+    fts_shutdown_tx: watch::Sender<bool>,
+    fts_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    is_shutdown: AtomicBool,
 }
 
 impl StorageEngine {
@@ -239,7 +243,7 @@ impl StorageEngine {
         }
         drop(init_conn);
 
-        let (ingest, writer_thread) = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx)?;
+        let runtime = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx)?;
 
         let mut readers = Vec::with_capacity(2);
         for _ in 0..2 {
@@ -251,16 +255,24 @@ impl StorageEngine {
         Ok(Self {
             db_path,
             cas,
-            ingest,
+            ingest: runtime.handle,
             readers,
-            _writer_thread: Mutex::new(Some(writer_thread)),
+            _writer_thread: Mutex::new(Some(runtime.writer_thread)),
+            fts_shutdown_tx: runtime.fts_shutdown_tx,
+            fts_task: Mutex::new(runtime.fts_task),
+            is_shutdown: AtomicBool::new(false),
         })
     }
 
-    /// Flushes queued writes, signals the ingest actor to stop, and joins the writer thread.
+    /// Flushes queued writes, signals the ingest and FTS actors to stop, and joins both cleanly.
+    /// Idempotent: subsequent calls after shutdown completes return `Ok(())`.
     pub async fn shutdown(&self) -> Result<(), String> {
+        if self.is_shutdown.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         let flush_res = self.ingest.flush().await;
         self.ingest.shutdown().await;
+        let _ = self.fts_shutdown_tx.send(true);
         let handle = self
             ._writer_thread
             .lock()
@@ -276,6 +288,10 @@ impl StorageEngine {
         } else {
             Ok(())
         };
+        let fts_handle = self.fts_task.lock().expect("fts mutex poisoned").take();
+        if let Some(fh) = fts_handle {
+            let _ = fh.await;
+        }
         flush_res?;
         join_res
     }
@@ -326,7 +342,10 @@ impl StorageEngine {
     pub fn remove_export_lease(&self, lease_id: &str) -> rusqlite::Result<()> {
         let conn = Connection::open(&self.db_path)?;
         configure_connection(&conn)?;
-        conn.execute("DELETE FROM active_leases WHERE lease_id = ?1", params![lease_id])?;
+        conn.execute(
+            "DELETE FROM active_leases WHERE lease_id = ?1",
+            params![lease_id],
+        )?;
         Ok(())
     }
 
