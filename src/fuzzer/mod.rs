@@ -99,7 +99,12 @@ impl PayloadIter {
         let pitch_len = if num_markers == 0 || wordlists.len() < num_markers {
             0
         } else {
-            wordlists.iter().take(num_markers).map(Vec::len).min().unwrap_or(0)
+            wordlists
+                .iter()
+                .take(num_markers)
+                .map(Vec::len)
+                .min()
+                .unwrap_or(0)
         };
         let cluster_done = num_markers == 0
             || (0..num_markers).any(|m| wordlists.get(m).is_none_or(Vec::is_empty));
@@ -234,7 +239,11 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
 
     let mut rebuilt = Vec::with_capacity(out.len() + 32);
     let mut saw_cl = false;
-    let line_sep = if sep_len == 4 { b"\r\n".as_slice() } else { b"\n".as_slice() };
+    let line_sep = if sep_len == 4 {
+        b"\r\n".as_slice()
+    } else {
+        b"\n".as_slice()
+    };
 
     let mut h_rest = head;
     let mut first = true;
@@ -311,9 +320,18 @@ impl ReplayClient {
 
     /// Parses raw HTTP wire bytes (binary-safe) and sends them to `target_url` with a 30 s total
     /// deadline and 10 MB response cap.
-    pub async fn send_raw(&self, target_url: &str, raw_request: &[u8]) -> Result<ReplayResponse, String> {
-        self.send_raw_capped(target_url, raw_request, FUZZER_MAX_RESP_BYTES, FUZZER_REQ_TIMEOUT)
-            .await
+    pub async fn send_raw(
+        &self,
+        target_url: &str,
+        raw_request: &[u8],
+    ) -> Result<ReplayResponse, String> {
+        self.send_raw_capped(
+            target_url,
+            raw_request,
+            FUZZER_MAX_RESP_BYTES,
+            FUZZER_REQ_TIMEOUT,
+        )
+        .await
     }
 
     /// Strictly parses raw HTTP wire bytes and sends them with an explicit total deadline and response cap.
@@ -338,28 +356,28 @@ impl ReplayClient {
                 .get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
         let uri_str = if is_abs {
-                let target_uri: Uri = parsed
-                    .target
-                    .parse()
-                    .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
-                if target_uri.scheme_str() != base.scheme_str()
-                    || target_uri.authority().map(|a| a.as_str())
-                        != base.authority().map(|a| a.as_str())
-                {
-                    return Err(
-                        "absolute-form request target authority differs from target_url".to_owned(),
-                    );
-                }
-                parsed.target.clone()
+            let target_uri: Uri = parsed
+                .target
+                .parse()
+                .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
+            if target_uri.scheme_str() != base.scheme_str()
+                || target_uri.authority().map(|a| a.as_str())
+                    != base.authority().map(|a| a.as_str())
+            {
+                return Err(
+                    "absolute-form request target authority differs from target_url".to_owned(),
+                );
+            }
+            parsed.target.clone()
+        } else {
+            let scheme = base.scheme_str().unwrap_or("http");
+            let auth = base.authority().map(|a| a.as_str()).unwrap_or("127.0.0.1");
+            if !parsed.target.starts_with('/') {
+                format!("{scheme}://{auth}/{}", parsed.target)
             } else {
-                let scheme = base.scheme_str().unwrap_or("http");
-                let auth = base.authority().map(|a| a.as_str()).unwrap_or("127.0.0.1");
-                if !parsed.target.starts_with('/') {
-                    format!("{scheme}://{auth}/{}", parsed.target)
-                } else {
-                    format!("{scheme}://{auth}{}", parsed.target)
-                }
-            };
+                format!("{scheme}://{auth}{}", parsed.target)
+            }
+        };
 
         let mut builder = Request::builder().method(parsed.method).uri(uri_str);
         if let Some(ver) = parsed.version {
@@ -632,7 +650,12 @@ impl FuzzerEngine {
                         }
                     }
                     match client
-                        .send_raw_capped(&target, &raw, FUZZER_FUZZ_MAX_RESP_BYTES, FUZZER_REQ_TIMEOUT)
+                        .send_raw_capped(
+                            &target,
+                            &raw,
+                            FUZZER_FUZZ_MAX_RESP_BYTES,
+                            FUZZER_REQ_TIMEOUT,
+                        )
                         .await
                     {
                         Ok(resp) => {
@@ -646,7 +669,9 @@ impl FuzzerEngine {
                             {
                                 Ok(Ok(h)) => (Some(h), None),
                                 Ok(Err(e)) => (None, Some(e)),
-                                Err(join_err) => (None, Some(format!("cas task failed: {join_err}"))),
+                                Err(join_err) => {
+                                    (None, Some(format!("cas task failed: {join_err}")))
+                                }
                             };
                             Some(FuzzAttemptRecord {
                                 run_id,
@@ -747,7 +772,10 @@ impl FuzzerEngine {
             (FuzzRunStatus::Completed, "completed")
         };
         if let Err(e) = self.update_run_status(spec.run_id, final_status) {
-            eprintln!("WARNING: failed to update fuzz run {} status: {e}", spec.run_id);
+            eprintln!(
+                "WARNING: failed to update fuzz run {} status: {e}",
+                spec.run_id
+            );
             status_str = "failed";
         }
         self.emit_progress(
@@ -799,7 +827,8 @@ mod tests {
         assert_eq!(defaults, vec![b"admin".to_vec(), b"secret".to_vec()]);
 
         let wl = vec![vec![b"bob".to_vec(), b"alice".to_vec()]];
-        let sniper: Vec<Vec<Vec<u8>>> = PayloadIter::new(AttackMode::Sniper, wl, defaults).collect();
+        let sniper: Vec<Vec<Vec<u8>>> =
+            PayloadIter::new(AttackMode::Sniper, wl, defaults).collect();
         // 2 markers * 2 words = 4 combinations, one position at a time
         assert_eq!(sniper.len(), 4);
         assert_eq!(sniper[0], vec![b"bob".to_vec(), b"secret".to_vec()]);

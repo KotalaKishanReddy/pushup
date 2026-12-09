@@ -86,7 +86,8 @@ pub async fn run_mcp_stdio(
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = handle_tool_call(&storage, data_dir, allow_active, insecure, name, &args).await;
+                let result =
+                    handle_tool_call(&storage, data_dir, allow_active, insecure, name, &args).await;
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -201,7 +202,10 @@ async fn handle_tool_call(
 ) -> Value {
     match name {
         "history_search" => {
-            let host = args.get("host").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let host = args
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let method = args
                 .get("method")
                 .and_then(|v| v.as_str())
@@ -321,7 +325,9 @@ async fn handle_tool_call(
                         "response_preview": resp_preview,
                     }))
                 }
-                Err(rusqlite::Error::QueryReturnedNoRows) => tool_err(format!("request {id} not found")),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    tool_err(format!("request {id} not found"))
+                }
                 Err(e) => tool_err(format!("history_get failed: {e}")),
             }
         }
@@ -329,8 +335,10 @@ async fn handle_tool_call(
             let db_path = data_dir.join("pushup.db");
             let db_size_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
             let counts = storage.with_reader(0, |conn| {
-                let requests: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?;
-                let fuzz_runs: i64 = conn.query_row("SELECT COUNT(*) FROM fuzz_runs", [], |r| r.get(0))?;
+                let requests: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?;
+                let fuzz_runs: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM fuzz_runs", [], |r| r.get(0))?;
                 let blobs: i64 = conn.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
                 Ok((requests, fuzz_runs, blobs))
             });

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use hudsucker::certificate_authority::{CertificateAuthority, RcgenAuthority};
-use hudsucker::rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use hudsucker::rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
 use hudsucker::rustls::crypto::aws_lc_rs;
 use hudsucker::rustls::ServerConfig;
 use hyper::http::uri::Authority;
@@ -40,7 +43,10 @@ impl PushupCa {
         let key_path = data_dir.join("ca.key");
 
         let (cert_pem, key_pem) = if cert_path.exists() && key_path.exists() {
-            (fs::read_to_string(&cert_path)?, fs::read_to_string(&key_path)?)
+            (
+                fs::read_to_string(&cert_path)?,
+                fs::read_to_string(&key_path)?,
+            )
         } else {
             let mut params = CertificateParams::default();
             let mut dn = DistinguishedName::new();

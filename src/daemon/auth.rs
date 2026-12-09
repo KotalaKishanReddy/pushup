@@ -366,7 +366,9 @@ mod tests {
         hdrs.insert(header::HOST, "127.0.0.1:8081".parse().unwrap());
         hdrs.insert(
             header::COOKIE,
-            format!("{SESSION_COOKIE_NAME}=expired_sess").parse().unwrap(),
+            format!("{SESSION_COOKIE_NAME}=expired_sess")
+                .parse()
+                .unwrap(),
         );
         assert_eq!(
             auth.authorize(&Method::GET, &hdrs).await,

@@ -101,7 +101,10 @@ pub struct ChainedBody {
 }
 
 impl ChainedBody {
-    pub fn from_frames(frames: Vec<Frame<Bytes>>, tail: Option<hudsucker::Body>) -> hudsucker::Body {
+    pub fn from_frames(
+        frames: Vec<Frame<Bytes>>,
+        tail: Option<hudsucker::Body>,
+    ) -> hudsucker::Body {
         hudsucker::Body::from(BoxBody::new(Self {
             prefix: VecDeque::from(frames),
             tail,
@@ -194,9 +197,11 @@ pub fn is_in_scope(rules: &[ScopeRule], host: &str, path: &str) -> bool {
 }
 
 pub fn extract_host_only(uri: &Uri, headers: &HeaderMap) -> Option<(String, Option<u16>)> {
-    let host_raw = uri
-        .host()
-        .or_else(|| headers.get(hyper::header::HOST).and_then(|v| v.to_str().ok()))?;
+    let host_raw = uri.host().or_else(|| {
+        headers
+            .get(hyper::header::HOST)
+            .and_then(|v| v.to_str().ok())
+    })?;
     let host_only = if host_raw.starts_with('[') {
         host_raw
             .trim_start_matches('[')
@@ -267,7 +272,10 @@ impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for 
         let allow = self.allow_private_and_loopback;
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+            if let Ok(ip) = host
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<IpAddr>()
+            {
                 if !allow && is_disallowed_ip(ip) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -276,9 +284,8 @@ impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for 
                 }
                 return Ok(vec![SocketAddr::new(ip, 0)].into_iter());
             }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .collect();
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             if addrs.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -340,7 +347,8 @@ pub fn is_loop_target(
     let Some((host_only, port)) = extract_host_only(uri, headers) else {
         return false;
     };
-    is_loopback_or_link_local(&host_only) && matches!(port, Some(p) if p == proxy_port || p == ui_port)
+    is_loopback_or_link_local(&host_only)
+        && matches!(port, Some(p) if p == proxy_port || p == ui_port)
 }
 
 /// Blocks forwarding to disallowed addresses when `--allow-remote` is active unless permitted.
@@ -377,7 +385,12 @@ pub async fn enforce_ssrf_connect_ws_policy<B>(
     if !allow_remote || allow_loopback_upstream {
         return false;
     }
-    if is_ssrf_blocked_upstream(req.uri(), req.headers(), allow_remote, allow_loopback_upstream) {
+    if is_ssrf_blocked_upstream(
+        req.uri(),
+        req.headers(),
+        allow_remote,
+        allow_loopback_upstream,
+    ) {
         return true;
     }
     let is_ws = req
@@ -385,9 +398,10 @@ pub async fn enforce_ssrf_connect_ws_policy<B>(
         .get_all(hyper::header::UPGRADE)
         .iter()
         .any(|hv| {
-            hv.to_str()
-                .ok()
-                .is_some_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("websocket")))
+            hv.to_str().ok().is_some_and(|s| {
+                s.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            })
         });
     if *req.method() == hyper::Method::CONNECT || is_ws {
         let Some((host_only, port_opt)) = extract_host_only(req.uri(), req.headers()) else {
@@ -539,7 +553,10 @@ pub fn try_replace_bytes_capped(
         }
         let mut out = Vec::with_capacity(input.len().min(max_bytes));
         let mut last = 0usize;
-        while let Some(rel) = input[last..].windows(pattern.len()).position(|w| w == pattern) {
+        while let Some(rel) = input[last..]
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+        {
             let idx = last + rel;
             let prefix_len = idx - last;
             if out
@@ -687,7 +704,10 @@ pub struct ParsedRawRequest {
 }
 
 /// Strictly parses a raw HTTP/1.x wire request without silently defaulting method/path or dropping malformed headers.
-pub fn parse_raw_http_request(raw: &[u8], require_separator: bool) -> Result<ParsedRawRequest, String> {
+pub fn parse_raw_http_request(
+    raw: &[u8],
+    require_separator: bool,
+) -> Result<ParsedRawRequest, String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -775,15 +795,22 @@ pub fn parse_edited_request(
     default_version: Version,
 ) -> Result<(Request<hudsucker::Body>, Vec<u8>), String> {
     let parsed = parse_raw_http_request(raw, true)?;
-    let new_uri: Uri = if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
-        parsed.target.parse().map_err(|e| format!("invalid URI: {e}"))?
-    } else if let (Some(scheme), Some(auth)) = (orig_uri.scheme_str(), orig_uri.authority()) {
-        format!("{scheme}://{auth}{}", parsed.target)
-            .parse()
-            .map_err(|e| format!("invalid URI: {e}"))?
-    } else {
-        parsed.target.parse().map_err(|e| format!("invalid URI: {e}"))?
-    };
+    let new_uri: Uri =
+        if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+            parsed
+                .target
+                .parse()
+                .map_err(|e| format!("invalid URI: {e}"))?
+        } else if let (Some(scheme), Some(auth)) = (orig_uri.scheme_str(), orig_uri.authority()) {
+            format!("{scheme}://{auth}{}", parsed.target)
+                .parse()
+                .map_err(|e| format!("invalid URI: {e}"))?
+        } else {
+            parsed
+                .target
+                .parse()
+                .map_err(|e| format!("invalid URI: {e}"))?
+        };
 
     let mut builder = Request::builder()
         .method(parsed.method)
@@ -860,7 +887,10 @@ pub fn parse_edited_response(
             .map_err(|e| format!("invalid header name '{k}': {e}"))?;
         let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
             .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
-        if matches!(hn.as_str(), "content-length" | "transfer-encoding" | "connection") {
+        if matches!(
+            hn.as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
             continue;
         }
         builder = builder.header(hn, hv);
@@ -1101,9 +1131,13 @@ mod tests {
         headers.insert(hyper::header::CONTENT_ENCODING, "gzip".parse().unwrap());
         headers.insert(hyper::header::CONTENT_LENGTH, "99".parse().unwrap());
 
-        let rewritten =
-            apply_body_rules(&mut headers, &compressed, &rules, MatchReplaceTarget::RespBody)
-                .unwrap();
+        let rewritten = apply_body_rules(
+            &mut headers,
+            &compressed,
+            &rules,
+            MatchReplaceTarget::RespBody,
+        )
+        .unwrap();
         assert_eq!(rewritten, b"hello REDACTED world");
         assert!(headers.get(hyper::header::CONTENT_ENCODING).is_none());
         assert_eq!(
@@ -1112,7 +1146,9 @@ mod tests {
         );
 
         let huge = vec![b'a'; MATCH_REPLACE_MAX_BODY_BYTES + 1];
-        assert!(apply_body_rules(&mut headers, &huge, &rules, MatchReplaceTarget::RespBody).is_none());
+        assert!(
+            apply_body_rules(&mut headers, &huge, &rules, MatchReplaceTarget::RespBody).is_none()
+        );
 
         let mut bomb_gz = GzEncoder::new(Vec::new(), Compression::best());
         bomb_gz
@@ -1153,7 +1189,9 @@ mod tests {
     #[test]
     fn strict_http_parser_rejects_malformed_lines_and_preserves_duplicates() {
         assert!(parse_raw_http_request(b"GET\r\nHost: a\r\n\r\n", true).is_err());
-        assert!(parse_raw_http_request(b"GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n", true).is_err());
+        assert!(
+            parse_raw_http_request(b"GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n", true).is_err()
+        );
         let parsed = parse_raw_http_request(
             b"POST /x HTTP/1.1\r\nX-Dup: one\r\nX-Dup: two\r\n\r\nbody",
             true,
@@ -1199,9 +1237,13 @@ mod tests {
             is_regex: false,
             enabled: true,
         }];
-        let rewritten =
-            apply_body_rules(&mut body_hdrs, bin_body, &body_rules, MatchReplaceTarget::RespBody)
-                .unwrap();
+        let rewritten = apply_body_rules(
+            &mut body_hdrs,
+            bin_body,
+            &body_rules,
+            MatchReplaceTarget::RespBody,
+        )
+        .unwrap();
         assert_eq!(rewritten, b"\xff\xfe\x00token=new\x80\x81");
     }
 

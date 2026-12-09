@@ -152,7 +152,9 @@ fn lazy_sniper_defaults_and_binary_substitution() {
     let mut tpl = b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n\xff\xfe".to_vec();
     tpl.extend_from_slice("§1§".as_bytes());
     let out = substitute_markers_and_recalc_length(&tpl, &[b"HELLO".to_vec()]);
-    assert!(out.starts_with(b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n\xff\xfeHELLO"));
+    assert!(
+        out.starts_with(b"POST /bin HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n\xff\xfeHELLO")
+    );
 
     // Pitchfork with fewer wordlists than markers returns None without panicking
     let mut pitch = PayloadIter::new(
@@ -275,7 +277,9 @@ async fn migration_v1_to_v2_backfills_truncated_capture_state() {
         .with_reader(0, |c| {
             let ver: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             let state: String =
-                c.query_row("SELECT capture_state FROM requests WHERE id = 1", [], |r| r.get(0))?;
+                c.query_row("SELECT capture_state FROM requests WHERE id = 1", [], |r| {
+                    r.get(0)
+                })?;
             Ok((ver, state))
         })
         .unwrap();
@@ -376,7 +380,8 @@ async fn parquet_export_redacts_headers_and_writes_manifest() {
             path: "/secret".to_owned(),
             status: Some(200),
             latency_ms: 4,
-            req_headers_json: r#"[["authorization","Bearer secret123"],["x-ok","keep"]]"#.to_owned(),
+            req_headers_json: r#"[["authorization","Bearer secret123"],["x-ok","keep"]]"#
+                .to_owned(),
             resp_headers_json: Some(r#"[["set-cookie","sid=abc"]]"#.to_owned()),
             req_blob_hash: None,
             resp_blob_hash: None,
@@ -447,7 +452,11 @@ async fn crash_recovery_marks_running_fuzz_runs_failed_and_cas_verify_blob() {
     let reopened = StorageEngine::open(dir.path()).unwrap();
     let status: String = reopened
         .with_reader(0, |c| {
-            c.query_row("SELECT status FROM fuzz_runs WHERE name = 'crashed'", [], |r| r.get(0))
+            c.query_row(
+                "SELECT status FROM fuzz_runs WHERE name = 'crashed'",
+                [],
+                |r| r.get(0),
+            )
         })
         .unwrap();
     assert_eq!(status, "failed");

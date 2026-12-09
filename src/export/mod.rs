@@ -195,7 +195,8 @@ impl ParquetExporter {
 
         let parquet_bytes = std::fs::read(out_path)?;
         let parquet_blake3 = blake3::hash(&parquet_bytes).to_hex().to_string();
-        let manifest_path = Path::new(&format!("{}.manifest.json", out_path.display())).to_path_buf();
+        let manifest_path =
+            Path::new(&format!("{}.manifest.json", out_path.display())).to_path_buf();
         let manifest = serde_json::json!({
             "schema_version": "2",
             "rows_exported": stats.rows_exported,
@@ -250,7 +251,8 @@ impl ParquetExporter {
                 while idx < chunk.len() && rows_in_batch < EXPORT_BATCH_MAX_ROWS {
                     let row = &chunk[idx];
                     let req_body = load_body_opt(storage, row.req_blob_hash.as_deref(), body_mode);
-                    let resp_body = load_body_opt(storage, row.resp_blob_hash.as_deref(), body_mode);
+                    let resp_body =
+                        load_body_opt(storage, row.resp_blob_hash.as_deref(), body_mode);
                     let row_bytes = req_body.as_ref().map_or(0, Vec::len)
                         + resp_body.as_ref().map_or(0, Vec::len);
 
@@ -366,7 +368,10 @@ fn load_body_opt(storage: &StorageEngine, hash: Option<&str>, mode: BodyMode) ->
     let h = hash?;
     match mode {
         BodyMode::HashOnly => None,
-        BodyMode::Preview => storage.cas().read_bytes_capped(h, PREVIEW_BODY_CAP_BYTES).ok(),
+        BodyMode::Preview => storage
+            .cas()
+            .read_bytes_capped(h, PREVIEW_BODY_CAP_BYTES)
+            .ok(),
         BodyMode::Full => storage.cas().read_bytes(h).ok(),
     }
 }
@@ -490,7 +495,8 @@ fn redact_headers_json(raw_json: &str, redact_headers: &[String]) -> String {
         }
         return serde_json::to_string(&pairs).unwrap_or_else(|_| raw_json.to_owned());
     }
-    if let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_json)
+    if let Ok(mut map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_json)
     {
         for (k, v) in &mut map {
             if redact_headers.iter().any(|r| k.eq_ignore_ascii_case(r)) {
