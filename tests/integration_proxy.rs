@@ -428,7 +428,7 @@ async fn live_proxy_capture_gzip_match_replace_and_intercept_drop() {
     let held_permits = handler
         .cas_persist_sem
         .clone()
-        .acquire_many_owned(64)
+        .acquire_many_owned(pushup::proxy::CAS_PERSIST_CONCURRENCY as u32)
         .await
         .unwrap();
     let dropped_cap_resp =

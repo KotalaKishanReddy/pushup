@@ -92,7 +92,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Maximum concurrent `spawn_blocking` CAS persistence tasks.
-pub const CAS_PERSIST_CONCURRENCY: usize = 64;
+pub const CAS_PERSIST_CONCURRENCY: usize = 512;
 
 /// Live `hudsucker::HttpHandler` wiring `Scope`, `Match & Replace`, `Intercept`, `TeeBody`,
 /// and `StorageEngine` capture ingestion.
