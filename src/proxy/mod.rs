@@ -18,9 +18,10 @@ use crate::storage::{CaptureRecord, CaptureState, MatchReplaceRule, MatchReplace
 
 use self::ca::PushupCa;
 use self::handler::{
-    apply_body_rules, apply_header_rules, build_tls_client_config, bytes_and_trailers_to_hudsucker_body,
-    is_in_scope, is_loop_target, is_loopback_or_link_local, is_ssrf_blocked_upstream,
-    parse_edited_request, parse_edited_response, serialize_request_wire, serialize_response_wire,
+    apply_body_rules, apply_header_rules, build_tls_client_config,
+    bytes_and_trailers_to_hudsucker_body, enforce_ssrf_connect_ws_policy, is_in_scope,
+    is_loop_target, is_loopback_or_link_local, parse_edited_request, parse_edited_response,
+    serialize_request_wire, serialize_response_wire,
     try_buffer_body_capped, ChainedBody, InterceptDecision, InterceptState, MatchReplaceBudget,
     PendingInterceptInfo, PolicyResolver, MATCH_REPLACE_MAX_BODY_BYTES,
 };
@@ -208,12 +209,13 @@ impl HttpHandler for PushupHttpHandler {
                 .into();
         }
 
-        if is_ssrf_blocked_upstream(
-            req.uri(),
-            req.headers(),
+        if enforce_ssrf_connect_ws_policy(
+            &mut req,
             self.config.allow_remote,
             self.config.allow_loopback_upstream,
-        ) {
+        )
+        .await
+        {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(hudsucker::Body::empty())
@@ -239,7 +241,10 @@ impl HttpHandler for PushupHttpHandler {
             .unwrap_or_else(|| "/".to_owned());
 
         // Strip x-pushup-hop for non-loopback upstreams; attach only when targeting loopback.
-        if is_loopback_or_link_local(&host.to_ascii_lowercase()) {
+        let hop_host = crate::proxy::handler::extract_host_only(req.uri(), req.headers())
+            .map(|(h, _)| h)
+            .unwrap_or_else(|| host.to_ascii_lowercase());
+        if is_loopback_or_link_local(&hop_host) {
             if let Ok(hv) = hyper::header::HeaderValue::from_str(&self.config.instance_id) {
                 req.headers_mut().insert("x-pushup-hop", hv);
             }

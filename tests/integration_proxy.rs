@@ -905,3 +905,383 @@ async fn api_history_newest_first_search_delete_and_replay_scope() {
         .unwrap();
     assert_eq!(allowed_replay.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn proxy_blocks_ipv4_mapped_ipv6_connect_ws_and_loop_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open_with_ws(dir.path(), Some(ws_tx.clone())).unwrap());
+    let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+    let proxy_addr = free_addr();
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: proxy_addr.port(),
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: true,
+            allow_loopback_upstream: false,
+            instance_id: "ssrf-v6-test".to_owned(),
+        },
+        storage,
+        ws_tx,
+    );
+    tokio::spawn(async move {
+        let _ = start_proxy_server(proxy_addr, ca, handler).await;
+    });
+
+    // Self-loop via IPv4-mapped IPv6 -> 508 Loop Detected
+    let loop_resp = send_proxy_http(
+        proxy_addr,
+        &format!("http://[::ffff:127.0.0.1]:{}/", proxy_addr.port()),
+    )
+    .await;
+    assert!(
+        loop_resp.contains("508 Loop Detected"),
+        "expected 508 Loop Detected, got: {loop_resp}"
+    );
+
+    // CONNECT [::ffff:127.0.0.1]:9999 -> 403 Forbidden
+    let mut conn = TcpStream::connect(proxy_addr).await.unwrap();
+    conn.write_all(
+        b"CONNECT [::ffff:127.0.0.1]:9999 HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:9999\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).await.unwrap();
+    let connect_resp = String::from_utf8_lossy(&buf);
+    assert!(
+        connect_resp.contains("403 Forbidden"),
+        "expected 403 on CONNECT [::ffff:127.0.0.1], got: {connect_resp}"
+    );
+
+    // WebSocket Upgrade to [::ffff:127.0.0.1] -> 403 Forbidden
+    let mut ws_conn = TcpStream::connect(proxy_addr).await.unwrap();
+    ws_conn
+        .write_all(
+            b"GET http://[::ffff:127.0.0.1]:9999/ws HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:9999\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut ws_buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(5), ws_conn.read(&mut ws_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let ws_resp = String::from_utf8_lossy(&ws_buf[..n]);
+    assert!(
+        ws_resp.contains("403 Forbidden"),
+        "expected 403 on WS upgrade to [::ffff:127.0.0.1], got: {ws_resp}"
+    );
+    // WebSocket Upgrade with multi-token header `Upgrade: dummy, websocket` -> 403 Forbidden
+    let mut ws_conn2 = TcpStream::connect(proxy_addr).await.unwrap();
+    ws_conn2
+        .write_all(
+            b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: dummy, websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut ws_buf2 = vec![0u8; 4096];
+    let n2 = tokio::time::timeout(Duration::from_secs(5), ws_conn2.read(&mut ws_buf2))
+        .await
+        .unwrap()
+        .unwrap();
+    let ws_resp2 = String::from_utf8_lossy(&ws_buf2[..n2]);
+    assert!(
+        ws_resp2.contains("403 Forbidden"),
+        "expected 403 on multi-token WS upgrade under allow_remote, got: {ws_resp2}"
+    );
+}
+
+#[tokio::test]
+async fn fuzzer_blocks_post_substitution_out_of_scope_path() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let admin_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let admin_hits_clone = admin_hits.clone();
+    let upstream_router = Router::new()
+        .route("/public", get(|| async { "ok" }))
+        .route(
+            "/admin",
+            get(move || {
+                let hits = admin_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "secret_admin"
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (auth, code) = AuthState::init(dir.path(), 8081).unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let (ws_tx, _) = broadcast::channel(16);
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: 0,
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "fuzz-scope-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx.clone(),
+    );
+    *handler.scope_rules.write().await = vec![
+        pushup::storage::ScopeRule {
+            id: 1,
+            pattern: "127.0.0.1".into(),
+            is_regex: false,
+            include: true,
+            enabled: true,
+        },
+        pushup::storage::ScopeRule {
+            id: 2,
+            pattern: "/admin".into(),
+            is_regex: false,
+            include: false,
+            enabled: true,
+        },
+    ];
+
+    let app = build_router(AppState {
+        auth,
+        storage: storage.clone(),
+        proxy_handler: handler,
+        replay_client: ReplayClient::new_with_policy(false, true),
+        insecure: false,
+        global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
+        fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_pauses: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_tracker: FuzzTaskTracker::default(),
+        ws_tx,
+    });
+
+    let sess_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie_kv = sess_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let sess_json: serde_json::Value =
+        serde_json::from_slice(&sess_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let csrf = sess_json["csrf_token"].as_str().unwrap().to_owned();
+
+    let raw_tpl = format!("GET /§path§ HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+    let raw_b64 = pushup::daemon::auth::b64_encode(raw_tpl.as_bytes());
+    let fuzz_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/fuzzer/runs")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "post-sub-scope",
+                        "raw_request_b64": raw_b64,
+                        "target_url": format!("http://{upstream_addr}/public"),
+                        "mode": "sniper",
+                        "wordlists": [["admin"]],
+                        "concurrency": 1,
+                        "allow_out_of_scope": false,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fuzz_res.status(), StatusCode::ACCEPTED);
+    let run_id = serde_json::from_slice::<serde_json::Value>(
+        &fuzz_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["run_id"]
+        .as_i64()
+        .unwrap();
+
+    for _ in 0..40 {
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fuzzer/runs/{run_id}"))
+                    .header(header::HOST, "127.0.0.1:8081")
+                    .header(header::COOKIE, &cookie_kv)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        if body["run"]["status"] != "running" {
+            let err = body["attempts"][0]["error_text"].as_str().unwrap_or("");
+            assert!(
+                err.contains("outside configured Scope"),
+                "expected scope error in attempt, got: {body}"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(admin_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn intercept_cancellation_cleans_up_pending_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws_tx, _) = broadcast::channel(16);
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: 8080,
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: false,
+            allow_loopback_upstream: true,
+            instance_id: "cancel-test".to_owned(),
+        },
+        storage,
+        ws_tx,
+    );
+    *handler.intercept.max_pending.write().await = 1;
+
+    let fut = handler
+        .intercept
+        .pause_and_wait(pushup::proxy::handler::PendingInterceptInfo {
+            id: "cancelled-1".to_owned(),
+            kind: "request".to_owned(),
+            method: "GET".to_owned(),
+            url: "http://127.0.0.1/test".to_owned(),
+            raw_b64: String::new(),
+        });
+    let _ = tokio::time::timeout(Duration::from_millis(20), fut).await;
+    assert!(
+        handler.intercept.list_pending().await.is_empty(),
+        "cancelled pause_and_wait leaked PendingEntry"
+    );
+}
+
+#[tokio::test]
+async fn replay_blocks_absolute_target_scope_bypass_and_fuzzer_honors_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth, code) = AuthState::init(dir.path(), 8081).unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let (ws_tx, _) = broadcast::channel(16);
+    let handler = PushupHttpHandler::new(
+        ProxyConfig {
+            proxy_port: 0,
+            ui_port: 8081,
+            insecure_upstream_tls: false,
+            allow_remote: true,
+            allow_loopback_upstream: false,
+            instance_id: "scope-bypass-test".to_owned(),
+        },
+        storage.clone(),
+        ws_tx.clone(),
+    );
+    *handler.scope_rules.write().await = vec![pushup::storage::ScopeRule {
+        id: 1,
+        pattern: "allowed.example".into(),
+        is_regex: false,
+        include: true,
+        enabled: true,
+    }];
+
+    let app = build_router(AppState {
+        auth,
+        storage,
+        proxy_handler: handler,
+        replay_client: ReplayClient::new_with_policy(false, false),
+        insecure: false,
+        global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
+        fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_pauses: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_tracker: FuzzTaskTracker::default(),
+        ws_tx,
+    });
+
+    let sess_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/session")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie_kv = sess_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let sess_json: serde_json::Value =
+        serde_json::from_slice(&sess_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let csrf = sess_json["csrf_token"].as_str().unwrap().to_owned();
+
+    // Replay with in-scope target_url but out-of-scope absolute URI in raw_request_b64 -> 403
+    let raw_b64 = pushup::daemon::auth::b64_encode(
+        b"GET http://127.0.0.1:9999/secret HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+    );
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/replay")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::ORIGIN, "http://127.0.0.1:8081")
+                .header(header::COOKIE, &cookie_kv)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_url": "http://allowed.example/ok",
+                        "raw_request_b64": raw_b64,
+                        "allow_out_of_scope": false,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}

@@ -193,7 +193,7 @@ pub fn is_in_scope(rules: &[ScopeRule], host: &str, path: &str) -> bool {
     included
 }
 
-fn extract_host_only(uri: &Uri, headers: &HeaderMap) -> Option<(String, Option<u16>)> {
+pub fn extract_host_only(uri: &Uri, headers: &HeaderMap) -> Option<(String, Option<u16>)> {
     let host_raw = uri
         .host()
         .or_else(|| headers.get(hyper::header::HOST).and_then(|v| v.to_str().ok()))?;
@@ -300,13 +300,21 @@ impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for 
     }
 }
 
-/// Checks if a host string is loopback or link-local (`127.0.0.0/8`, `::1`, `localhost`, `169.254.0.0/16`).
+/// Checks if a host string is loopback, unspecified, or link-local (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`, `localhost`, `0.0.0.0`, `169.254.0.0/16`).
 pub fn is_loopback_or_link_local(host_only: &str) -> bool {
-    if host_only == "localhost" || host_only == "0.0.0.0" {
+    let trimmed = host_only.trim_matches(|c| c == '[' || c == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "0.0.0.0" {
         return true;
     }
-    if let Ok(ip) = host_only.parse::<IpAddr>() {
-        if ip.is_loopback() {
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
             return true;
         }
         if let IpAddr::V4(v4) = ip {
@@ -335,7 +343,7 @@ pub fn is_loop_target(
     is_loopback_or_link_local(&host_only) && matches!(port, Some(p) if p == proxy_port || p == ui_port)
 }
 
-/// Blocks forwarding to loopback/link-local addresses when `--allow-remote` is active unless permitted.
+/// Blocks forwarding to disallowed addresses when `--allow-remote` is active unless permitted.
 pub fn is_ssrf_blocked_upstream(
     uri: &Uri,
     headers: &HeaderMap,
@@ -348,7 +356,79 @@ pub fn is_ssrf_blocked_upstream(
     let Some((host_only, _)) = extract_host_only(uri, headers) else {
         return false;
     };
-    is_loopback_or_link_local(&host_only)
+    if is_loopback_or_link_local(&host_only) {
+        return true;
+    }
+    let trimmed = host_only.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return is_disallowed_ip(ip);
+    }
+    false
+}
+
+/// Enforces outbound SSRF policy on `CONNECT` and WebSocket upgrade paths that bypass `HttpConnector`.
+/// Returns `true` if the request must be blocked (`403 Forbidden`).
+/// For `CONNECT` to DNS hostnames, pins the validated IP into `req.uri_mut()` to prevent DNS rebinding.
+pub async fn enforce_ssrf_connect_ws_policy<B>(
+    req: &mut hyper::Request<B>,
+    allow_remote: bool,
+    allow_loopback_upstream: bool,
+) -> bool {
+    if !allow_remote || allow_loopback_upstream {
+        return false;
+    }
+    if is_ssrf_blocked_upstream(req.uri(), req.headers(), allow_remote, allow_loopback_upstream) {
+        return true;
+    }
+    let is_ws = req
+        .headers()
+        .get_all(hyper::header::UPGRADE)
+        .iter()
+        .any(|hv| {
+            hv.to_str()
+                .ok()
+                .is_some_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("websocket")))
+        });
+    if *req.method() == hyper::Method::CONNECT || is_ws {
+        let Some((host_only, port_opt)) = extract_host_only(req.uri(), req.headers()) else {
+            return true;
+        };
+        let trimmed = host_only.trim_matches(|c| c == '[' || c == ']').to_owned();
+        if trimmed.parse::<IpAddr>().is_err() {
+            if is_ws && *req.method() != hyper::Method::CONNECT {
+                // Direct WS upgrades bypass HttpConnector and cannot be IP-pinned without breaking TLS SNI.
+                return true;
+            }
+            let port = port_opt.unwrap_or(443);
+            match tokio::net::lookup_host((trimmed.as_str(), port)).await {
+                Ok(addrs) => {
+                    let mut pinned: Option<std::net::SocketAddr> = None;
+                    for sa in addrs {
+                        if is_disallowed_ip(sa.ip()) {
+                            return true;
+                        }
+                        if pinned.is_none() {
+                            pinned = Some(sa);
+                        }
+                    }
+                    let Some(sa) = pinned else {
+                        return true;
+                    };
+                    let pinned_auth = match sa.ip() {
+                        IpAddr::V4(v4) => format!("{v4}:{port}"),
+                        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+                    };
+                    if let Ok(pinned_uri) = pinned_auth.parse::<Uri>() {
+                        *req.uri_mut() = pinned_uri;
+                    } else {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 /// Applies ordered header `Match & Replace` rules while preserving untouched headers and duplicates verbatim.
@@ -879,16 +959,49 @@ impl InterceptState {
             }
             map.insert(id.clone(), PendingEntry { info, tx });
         }
+        let mut guard = PendingInterceptGuard {
+            pending: Arc::clone(&self.pending),
+            id: id.clone(),
+            active: true,
+        };
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(dec)) => Ok(dec),
+            Ok(Ok(dec)) => {
+                guard.active = false;
+                Ok(dec)
+            }
             Ok(Err(_)) => {
                 self.pending.lock().await.remove(&id);
+                guard.active = false;
                 Err("intercept channel closed")
             }
             Err(_) => {
                 self.pending.lock().await.remove(&id);
+                guard.active = false;
                 Err("intercept decision timed out")
             }
+        }
+    }
+}
+
+struct PendingInterceptGuard {
+    pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
+    id: String,
+    active: bool,
+}
+
+impl Drop for PendingInterceptGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(&self.id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending = Arc::clone(&self.pending);
+            let id = self.id.clone();
+            handle.spawn(async move {
+                pending.lock().await.remove(&id);
+            });
         }
     }
 }

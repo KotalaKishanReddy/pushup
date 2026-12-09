@@ -273,11 +273,16 @@ type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector<PolicyResol
 #[derive(Clone)]
 pub struct ReplayClient {
     client: HttpsClient,
+    allow_private_and_loopback: bool,
 }
 
 impl ReplayClient {
     pub fn new(insecure: bool) -> Self {
         Self::new_with_policy(insecure, true)
+    }
+
+    pub fn allow_private_and_loopback(&self) -> bool {
+        self.allow_private_and_loopback
     }
 
     pub fn new_with_policy(insecure: bool, allow_private_and_loopback: bool) -> Self {
@@ -298,7 +303,10 @@ impl ReplayClient {
             .http2_initial_stream_window_size(FUZZER_H2_STREAM_WINDOW)
             .http2_initial_connection_window_size(FUZZER_H2_CONN_WINDOW)
             .build(https);
-        Self { client }
+        Self {
+            client,
+            allow_private_and_loopback,
+        }
     }
 
     /// Parses raw HTTP wire bytes (binary-safe) and sends them to `target_url` with a 30 s total
@@ -321,13 +329,36 @@ impl ReplayClient {
         let base: Uri = target_url
             .parse()
             .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
-        let uri_str =
-            if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
+        let is_abs = parsed
+            .target
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || parsed
+                .target
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        let uri_str = if is_abs {
+                let target_uri: Uri = parsed
+                    .target
+                    .parse()
+                    .map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
+                if target_uri.scheme_str() != base.scheme_str()
+                    || target_uri.authority().map(|a| a.as_str())
+                        != base.authority().map(|a| a.as_str())
+                {
+                    return Err(
+                        "absolute-form request target authority differs from target_url".to_owned(),
+                    );
+                }
                 parsed.target.clone()
             } else {
                 let scheme = base.scheme_str().unwrap_or("http");
                 let auth = base.authority().map(|a| a.as_str()).unwrap_or("127.0.0.1");
-                format!("{scheme}://{auth}{}", parsed.target)
+                if !parsed.target.starts_with('/') {
+                    format!("{scheme}://{auth}/{}", parsed.target)
+                } else {
+                    format!("{scheme}://{auth}{}", parsed.target)
+                }
             };
 
         let mut builder = Request::builder().method(parsed.method).uri(uri_str);
@@ -390,6 +421,8 @@ pub struct FuzzJobSpec {
     pub rate_limit_rps: Option<u32>,
     pub cancel_rx: watch::Receiver<bool>,
     pub pause_rx: watch::Receiver<bool>,
+    pub scope_rules: Vec<crate::storage::ScopeRule>,
+    pub allow_out_of_scope: bool,
 }
 
 /// Executes memory-bounded streaming fuzz runs via `JoinSet` + `PayloadIter`.
@@ -407,8 +440,18 @@ impl FuzzerEngine {
         ws_tx: Option<broadcast::Sender<String>>,
         global_sem: Arc<Semaphore>,
     ) -> Self {
+        Self::new_with_policy(storage, insecure, true, ws_tx, global_sem)
+    }
+
+    pub fn new_with_policy(
+        storage: Arc<StorageEngine>,
+        insecure: bool,
+        allow_private_and_loopback: bool,
+        ws_tx: Option<broadcast::Sender<String>>,
+        global_sem: Arc<Semaphore>,
+    ) -> Self {
         Self {
-            client: ReplayClient::new(insecure),
+            client: ReplayClient::new_with_policy(insecure, allow_private_and_loopback),
             storage,
             ws_tx,
             global_sem,
@@ -510,6 +553,8 @@ impl FuzzerEngine {
                 let target = spec.target_url.clone();
                 let raw = substitute_markers_and_recalc_length(&spec.template, &payload_vec);
                 let run_id = spec.run_id;
+                let scope_rules = spec.scope_rules.clone();
+                let allow_out_of_scope = spec.allow_out_of_scope;
                 let payload_strs: Vec<String> = payload_vec
                     .iter()
                     .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -519,6 +564,73 @@ impl FuzzerEngine {
                     let _permit = permit;
                     let ts_ms = crate::storage::gc::current_time_ms();
                     let payload_json = serde_json::to_string(&payload_strs).unwrap_or_default();
+                    if !allow_out_of_scope && !scope_rules.is_empty() {
+                        let scope_err = match parse_raw_http_request(&raw, false) {
+                            Ok(parsed) => {
+                                let is_abs = parsed
+                                    .target
+                                    .get(..7)
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                                    || parsed
+                                        .target
+                                        .get(..8)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                                if is_abs {
+                                    match parsed.target.parse::<Uri>() {
+                                        Ok(u)
+                                            if crate::proxy::handler::is_in_scope(
+                                                &scope_rules,
+                                                u.host().unwrap_or(""),
+                                                u.path(),
+                                            ) =>
+                                        {
+                                            None
+                                        }
+                                        _ => Some(
+                                            "request-target URI is outside configured Scope"
+                                                .to_owned(),
+                                        ),
+                                    }
+                                } else {
+                                    let host = target
+                                        .parse::<Uri>()
+                                        .ok()
+                                        .and_then(|u| u.host().map(str::to_owned))
+                                        .unwrap_or_default();
+                                    let eff_path = if parsed.target.starts_with('/') {
+                                        parsed.target.as_str()
+                                    } else {
+                                        "/"
+                                    };
+                                    if crate::proxy::handler::is_in_scope(
+                                        &scope_rules,
+                                        &host,
+                                        eff_path,
+                                    ) {
+                                        None
+                                    } else {
+                                        Some(
+                                            "request-target path is outside configured Scope"
+                                                .to_owned(),
+                                        )
+                                    }
+                                }
+                            }
+                            Err(e) => Some(e),
+                        };
+                        if let Some(err) = scope_err {
+                            return Some(FuzzAttemptRecord {
+                                run_id,
+                                ts_ms,
+                                payload_json,
+                                status: None,
+                                resp_len: 0,
+                                latency_ms: 0,
+                                resp_blob_hash: None,
+                                error_text: Some(err),
+                            });
+                        }
+                    }
                     match client
                         .send_raw_capped(&target, &raw, FUZZER_FUZZ_MAX_RESP_BYTES, FUZZER_REQ_TIMEOUT)
                         .await

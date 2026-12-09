@@ -410,6 +410,7 @@ struct ReplayReq {
 async fn check_active_scope(
     st: &AppState,
     target_url: &str,
+    raw_request: &[u8],
     allow_out_of_scope: bool,
 ) -> Result<(), Response> {
     if allow_out_of_scope {
@@ -437,6 +438,53 @@ async fn check_active_scope(
         )
             .into_response());
     }
+    if let Ok(parsed) = crate::proxy::handler::parse_raw_http_request(raw_request, false) {
+        let is_abs = parsed
+            .target
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || parsed
+                .target
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if is_abs {
+            let eff_uri: hyper::Uri = parsed.target.parse().map_err(|_| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "absolute-form request target is outside configured Scope"
+                    })),
+                )
+                    .into_response()
+            })?;
+            let eff_host = eff_uri.host().unwrap_or("");
+            let eff_path = eff_uri.path();
+            if !is_in_scope(&rules, eff_host, eff_path) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "request-target URI is outside configured Scope (pass allow_out_of_scope: true to override)"
+                    })),
+                )
+                    .into_response());
+            }
+        } else {
+            let eff_path = if parsed.target.starts_with('/') {
+                parsed.target.as_str()
+            } else {
+                "/"
+            };
+            if !is_in_scope(&rules, host, eff_path) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "request-target path is outside configured Scope (pass allow_out_of_scope: true to override)"
+                    })),
+                )
+                    .into_response());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -448,12 +496,13 @@ async fn post_replay(
     if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
         return code.into_response();
     }
-    if let Err(resp) = check_active_scope(&st, &body.target_url, body.allow_out_of_scope).await {
-        return resp;
-    }
     let Ok(raw) = b64_decode(&body.raw_request_b64) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if let Err(resp) = check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
+    {
+        return resp;
+    }
     match st.replay_client.send_raw(&body.target_url, &raw).await {
         Ok(resp) => Json(serde_json::json!({
             "status": resp.status,
@@ -489,7 +538,15 @@ async fn post_fuzzer_run(
     if let Err(code) = st.auth.authorize(&Method::POST, &headers).await {
         return code.into_response();
     }
-    if let Err(resp) = check_active_scope(&st, &body.target_url, body.allow_out_of_scope).await {
+    let Ok(raw) = b64_decode(&body.raw_request_b64) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid raw_request_b64" })),
+        )
+            .into_response();
+    };
+    if let Err(resp) = check_active_scope(&st, &body.target_url, &raw, body.allow_out_of_scope).await
+    {
         return resp;
     }
     if body
@@ -505,13 +562,6 @@ async fn post_fuzzer_run(
         )
             .into_response();
     }
-    let Ok(raw) = b64_decode(&body.raw_request_b64) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid raw_request_b64" })),
-        )
-            .into_response();
-    };
     let num_markers = extract_marker_defaults(&raw).len();
     if num_markers == 0 {
         return (
@@ -540,9 +590,10 @@ async fn post_fuzzer_run(
         )
             .into_response();
     }
-    let engine = FuzzerEngine::new(
+    let engine = FuzzerEngine::new_with_policy(
         st.storage.clone(),
         st.insecure,
+        st.replay_client.allow_private_and_loopback(),
         Some(st.ws_tx.clone()),
         st.global_fuzz_sem.clone(),
     );
@@ -563,6 +614,9 @@ async fn post_fuzzer_run(
     let pauses = st.fuzz_pauses.clone();
     let _task_guard = st.fuzz_tracker.enter();
 
+    let scope_rules = st.proxy_handler.scope_rules.read().await.clone();
+    let allow_out_of_scope = body.allow_out_of_scope;
+
     tokio::spawn(async move {
         let _guard = _task_guard;
         engine
@@ -576,6 +630,8 @@ async fn post_fuzzer_run(
                 rate_limit_rps,
                 cancel_rx,
                 pause_rx,
+                scope_rules,
+                allow_out_of_scope,
             })
             .await;
         cancels.lock().await.remove(&run_id);
