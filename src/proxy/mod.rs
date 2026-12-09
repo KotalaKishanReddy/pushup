@@ -91,8 +91,10 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Maximum concurrent `spawn_blocking` CAS persistence tasks.
+/// Maximum queued CAS persistence jobs awaiting worker execution.
 pub const CAS_PERSIST_CONCURRENCY: usize = 4096;
+/// Maximum concurrent `spawn_blocking` CAS persistence workers.
+pub const CAS_PERSIST_WORKERS: usize = 16;
 
 /// Live `hudsucker::HttpHandler` wiring `Scope`, `Match & Replace`, `Intercept`, `TeeBody`,
 /// and `StorageEngine` capture ingestion.
@@ -105,6 +107,7 @@ pub struct PushupHttpHandler {
     pub intercept: InterceptState,
     pub tee_semaphore: Arc<Semaphore>,
     pub cas_persist_sem: Arc<Semaphore>,
+    cas_worker_sem: Arc<Semaphore>,
     pub tee_metrics: Arc<TeeMetrics>,
     pub mr_budget: MatchReplaceBudget,
     pub ws_tx: broadcast::Sender<String>,
@@ -127,6 +130,7 @@ impl PushupHttpHandler {
             intercept: InterceptState::default(),
             tee_semaphore: Arc::new(Semaphore::new(GLOBAL_CAPTURE_BUDGET_BYTES)),
             cas_persist_sem: Arc::new(Semaphore::new(CAS_PERSIST_CONCURRENCY)),
+            cas_worker_sem: Arc::new(Semaphore::new(CAS_PERSIST_WORKERS)),
             tee_metrics: Arc::new(TeeMetrics::default()),
             mr_budget: MatchReplaceBudget::default(),
             ws_tx,
@@ -553,6 +557,7 @@ impl HttpHandler for PushupHttpHandler {
         let storage = self.storage.clone();
         let sem = self.tee_semaphore.clone();
         let cas_sem = self.cas_persist_sem.clone();
+        let cas_worker_sem = self.cas_worker_sem.clone();
         let metrics = self.tee_metrics.clone();
         let metrics_bg = self.tee_metrics.clone();
         let (parts, body) = res.into_parts();
@@ -563,7 +568,7 @@ impl HttpHandler for PushupHttpHandler {
                 drop(req_comp);
                 drop(resp_comp);
                 metrics_bg
-                    .tee_drops
+                    .cas_queue_drops
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let record = CaptureRecord {
                     ts_ms: req_info.ts_ms,
@@ -602,49 +607,58 @@ impl HttpHandler for PushupHttpHandler {
             let req_mime = req_info.req_mime.clone();
             let req_encoding = req_info.req_encoding.clone();
             let ts_ms = req_info.ts_ms;
-            tokio::task::spawn_blocking(move || {
-                let _cas_guard = _cas_permit;
-                let (req_hash, req_trunc, req_len, req_dropped, req_failed) =
-                    persist_completion_blocking(&storage_bg, req_comp);
-                let (resp_hash, resp_trunc, resp_len, resp_dropped, resp_failed) =
-                    persist_completion_blocking(&storage_bg, Some(resp_comp));
-
-                let capture_state = if req_failed || resp_failed {
-                    CaptureState::Failed
-                } else if req_dropped || resp_dropped {
-                    CaptureState::Dropped
-                } else if req_trunc || resp_trunc {
-                    CaptureState::Truncated
-                } else {
-                    CaptureState::Complete
+            let cas_worker_sem_bg = cas_worker_sem.clone();
+            tokio::spawn(async move {
+                let Ok(_worker_permit) = cas_worker_sem_bg.acquire_owned().await else {
+                    drop(_cas_permit);
+                    return;
                 };
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _cas_guard = _cas_permit;
+                    let _worker_guard = _worker_permit;
+                    let (req_hash, req_trunc, req_len, req_dropped, req_failed) =
+                        persist_completion_blocking(&storage_bg, req_comp);
+                    let (resp_hash, resp_trunc, resp_len, resp_dropped, resp_failed) =
+                        persist_completion_blocking(&storage_bg, Some(resp_comp));
 
-                let record = CaptureRecord {
-                    ts_ms,
-                    protocol,
-                    host,
-                    method,
-                    path,
-                    status,
-                    latency_ms,
-                    req_headers_json,
-                    resp_headers_json,
-                    req_blob_hash: req_hash,
-                    resp_blob_hash: resp_hash,
-                    req_size_bytes: req_len,
-                    resp_size_bytes: resp_len,
-                    is_truncated: req_trunc || resp_trunc,
-                    capture_state,
-                    error_text: None,
-                };
-                storage_bg.ingest().try_send_capture(
-                    record,
-                    req_mime,
-                    req_encoding,
-                    resp_mime,
-                    resp_encoding,
-                    req_len + resp_len + 256,
-                );
+                    let capture_state = if req_failed || resp_failed {
+                        CaptureState::Failed
+                    } else if req_dropped || resp_dropped {
+                        CaptureState::Dropped
+                    } else if req_trunc || resp_trunc {
+                        CaptureState::Truncated
+                    } else {
+                        CaptureState::Complete
+                    };
+
+                    let record = CaptureRecord {
+                        ts_ms,
+                        protocol,
+                        host,
+                        method,
+                        path,
+                        status,
+                        latency_ms,
+                        req_headers_json,
+                        resp_headers_json,
+                        req_blob_hash: req_hash,
+                        resp_blob_hash: resp_hash,
+                        req_size_bytes: req_len,
+                        resp_size_bytes: resp_len,
+                        is_truncated: req_trunc || resp_trunc,
+                        capture_state,
+                        error_text: None,
+                    };
+                    storage_bg.ingest().try_send_capture(
+                        record,
+                        req_mime,
+                        req_encoding,
+                        resp_mime,
+                        resp_encoding,
+                        req_len + resp_len + 256,
+                    );
+                })
+                .await;
             });
         });
         Response::from_parts(parts, tee.into_hudsucker_body())

@@ -17,6 +17,7 @@ pub const MAX_WIRE_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct TeeMetrics {
     pub tee_drops: AtomicU64,
+    pub cas_queue_drops: AtomicU64,
     pub tee_truncations: AtomicU64,
 }
 

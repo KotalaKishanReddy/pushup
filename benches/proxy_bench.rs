@@ -146,6 +146,10 @@ fn main() {
             .tee_metrics
             .tee_drops
             .load(std::sync::atomic::Ordering::Relaxed);
+        let cas_queue_drops = drain_handler
+            .tee_metrics
+            .cas_queue_drops
+            .load(std::sync::atomic::Ordering::Relaxed);
         let ingest_drops = storage
             .ingest()
             .metrics()
@@ -168,7 +172,7 @@ fn main() {
             .unwrap();
         assert_eq!(
             complete_count, TOTAL_REQS as i64,
-            "incomplete captures: tee_drops={tee_drops}, ingest_drops={ingest_drops}, ingest_errors={ingest_errors}"
+            "incomplete captures: tee_drops={tee_drops}, cas_queue_drops={cas_queue_drops}, ingest_drops={ingest_drops}, ingest_errors={ingest_errors}"
         );
 
         // Verify byte-for-byte CAS body integrity against the deterministic XOF payload

@@ -21,13 +21,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run tests
-        run: cargo test --all-targets
+      - name: Run unit and integration tests
+        run: cargo test --locked --lib --bins --tests
 
       - name: Run live proxy capture benchmark
-        run: cargo bench --bench proxy_bench
+        run: cargo bench --locked --bench proxy_bench
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

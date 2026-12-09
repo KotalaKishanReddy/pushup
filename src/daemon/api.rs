@@ -1001,6 +1001,7 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
         .unwrap_or(0);
     Json(serde_json::json!({
         "tee_drops": st.proxy_handler.tee_metrics.tee_drops.load(Ordering::Relaxed),
+        "cas_queue_drops": st.proxy_handler.tee_metrics.cas_queue_drops.load(Ordering::Relaxed),
         "tee_truncations": st.proxy_handler.tee_metrics.tee_truncations.load(Ordering::Relaxed),
         "ingest_drops": st.storage.ingest().metrics().ingest_drops.load(Ordering::Relaxed),
         "ingest_commit_errors": st.storage.ingest().metrics().ingest_commit_errors.load(Ordering::Relaxed),
