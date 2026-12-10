@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -62,6 +62,23 @@ pub struct IngestMetrics {
     pub queued_bytes: AtomicU64,
     pub fts_shed_count: AtomicU64,
     pub closed: std::sync::atomic::AtomicBool,
+    /// (hash, encoding, mime) jobs shed from the FTS pipeline, retained for
+    /// a one-shot backfill during shutdown when the FTS worker is gone.
+    pub fts_shed: Mutex<Vec<FtsShedItem>>,
+}
+
+/// One shed FTS indexing job: `(blob_hash, content_encoding, content_type)`.
+pub type FtsShedItem = (String, Option<String>, Option<String>);
+
+impl IngestMetrics {
+    pub(crate) fn record_fts_shed(&self, item: FtsShedItem) {
+        self.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut v) = self.fts_shed.lock() {
+            if v.len() < 10_000 {
+                v.push(item);
+            }
+        }
+    }
 }
 
 /// Handle to submit writes to the dedicated single-writer SQLite actor.
@@ -73,6 +90,23 @@ pub struct IngestHandle {
 }
 
 impl IngestHandle {
+    /// Handle with no actor behind it (read-only engines): all sends fail
+    /// closed-admission checks or closed-channel errors.
+    pub(crate) fn disconnected() -> Self {
+        let (tx, rx) = mpsc::channel::<WriteCmd>(1);
+        drop(rx);
+        let (fts_tx, fts_rx) = mpsc::channel(1);
+        drop(fts_rx);
+        Self {
+            tx,
+            fts_tx,
+            metrics: Arc::new(IngestMetrics {
+                closed: AtomicBool::new(true),
+                ..Default::default()
+            }),
+        }
+    }
+
     /// Stops admitting new writes (called at shutdown start so the writer
     /// and FTS worker can drain a finite, quiescing queue).
     pub fn close_admission(&self) {
@@ -266,12 +300,9 @@ impl IngestHandle {
         // IndexBlobFts harmlessly skips hashes with no blobs row.
         {
             for hash in fts_hashes {
-                if self
-                    .fts_tx
-                    .try_send((hash, None, Some("text/plain".to_owned())))
-                    .is_err()
-                {
-                    self.metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                let item = (hash, None, Some("text/plain".to_owned()));
+                if self.fts_tx.try_send(item.clone()).is_err() {
+                    self.metrics.record_fts_shed(item);
                 }
             }
         }
@@ -377,6 +408,7 @@ pub fn spawn_ingest_actor(
                 }
                 let cas_clone = cas_for_fts.clone();
                 let hash_clone = blob_hash.clone();
+                let shed_item = (blob_hash.clone(), encoding.clone(), mime.clone());
                 let extracted = tokio::task::spawn_blocking(move || {
                     let raw = cas_clone.read_bytes(&hash_clone).ok()?;
                     extract_indexable_text(&raw, encoding.as_deref(), mime.as_deref())
@@ -393,9 +425,7 @@ pub fn spawn_ingest_actor(
                         })
                         .is_err()
                     {
-                        metrics_for_fts
-                            .fts_shed_count
-                            .fetch_add(1, Ordering::Relaxed);
+                        metrics_for_fts.record_fts_shed(shed_item);
                     }
                 }
             }
@@ -624,7 +654,6 @@ fn flush_batch(
                             is_truncated: record.is_truncated,
                             capture_state: record.capture_state,
                             error_text: record.error_text,
-                            tags_json: "[]".to_owned(),
                         });
 
                         if let Some(hash) = record.req_blob_hash {
@@ -777,8 +806,9 @@ fn flush_batch(
     match tx.commit() {
         Ok(()) => {
             for item in pending_fts {
+                let recovery = item.clone();
                 if fts_tx.try_send(item).is_err() {
-                    metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                    metrics.record_fts_shed(recovery);
                 }
             }
             if let Some(ws) = ws_tx {

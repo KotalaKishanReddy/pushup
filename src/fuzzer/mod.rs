@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::proxy::handler::{build_tls_client_config, parse_raw_http_request, PolicyResolver};
+use crate::proxy::handler::{
+    build_tls_client_config, is_disallowed_ip, parse_raw_http_request, PolicyResolver,
+};
 use crate::storage::{
     configure_connection_for_mode, FuzzAttemptRecord, FuzzRunStatus, StorageEngine,
 };
@@ -79,11 +81,14 @@ pub fn extract_marker_defaults(template: &[u8]) -> Vec<Vec<u8>> {
     defaults
 }
 
-/// Lazy payload iterator avoiding eager Cartesian-product materialization.
+/// Lazy payload-index iterator avoiding eager Cartesian-product
+/// materialization and per-payload byte copies. Items are word indices:
+/// Sniper yields `[marker_idx, word_idx]`; Pitchfork/ClusterBomb yield one
+/// word index per marker. Resolve with [`resolve_payload_refs`].
 pub struct PayloadIter {
     mode: AttackMode,
-    wordlists: Vec<Vec<Vec<u8>>>,
-    defaults: Vec<Vec<u8>>,
+    lens: Vec<usize>,
+    num_markers: usize,
     // Sniper state: (marker_idx, word_idx)
     sniper_pos: usize,
     sniper_word: usize,
@@ -97,23 +102,22 @@ pub struct PayloadIter {
 
 impl PayloadIter {
     pub fn new(mode: AttackMode, wordlists: Vec<Vec<Vec<u8>>>, defaults: Vec<Vec<u8>>) -> Self {
-        let num_markers = defaults.len();
-        let pitch_len = if num_markers == 0 || wordlists.len() < num_markers {
+        Self::with_lens(mode, &wordlists, defaults.len())
+    }
+
+    pub fn with_lens(mode: AttackMode, wordlists: &[Vec<Vec<u8>>], num_markers: usize) -> Self {
+        let lens: Vec<usize> = wordlists.iter().map(Vec::len).collect();
+        let pitch_len = if num_markers == 0 || lens.len() < num_markers {
             0
         } else {
-            wordlists
-                .iter()
-                .take(num_markers)
-                .map(Vec::len)
-                .min()
-                .unwrap_or(0)
+            lens.iter().take(num_markers).min().copied().unwrap_or(0)
         };
-        let cluster_done = num_markers == 0
-            || (0..num_markers).any(|m| wordlists.get(m).is_none_or(Vec::is_empty));
+        let cluster_done =
+            num_markers == 0 || (0..num_markers).any(|m| lens.get(m).is_none_or(|&l| l == 0));
         Self {
             mode,
-            wordlists,
-            defaults,
+            lens,
+            num_markers,
             sniper_pos: 0,
             sniper_word: 0,
             pitch_idx: 0,
@@ -124,21 +128,20 @@ impl PayloadIter {
     }
 
     pub fn total_attempts(&self) -> usize {
-        let num_markers = self.defaults.len();
-        if num_markers == 0 || self.wordlists.is_empty() {
+        if self.num_markers == 0 || self.lens.is_empty() {
             return 0;
         }
         match self.mode {
-            AttackMode::Sniper => num_markers.saturating_mul(self.wordlists[0].len()),
+            AttackMode::Sniper => self.num_markers.saturating_mul(self.lens[0]),
             AttackMode::Pitchfork => self.pitch_len,
             AttackMode::ClusterBomb => {
                 if self.cluster_done {
                     0
                 } else {
-                    self.wordlists
+                    self.lens
                         .iter()
-                        .take(num_markers)
-                        .fold(1usize, |acc, w| acc.saturating_mul(w.len()))
+                        .take(self.num_markers)
+                        .fold(1usize, |acc, &l| acc.saturating_mul(l))
                 }
             }
         }
@@ -146,23 +149,20 @@ impl PayloadIter {
 }
 
 impl Iterator for PayloadIter {
-    type Item = Vec<Vec<u8>>;
+    type Item = Vec<usize>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let num_markers = self.defaults.len();
-        if num_markers == 0 || self.wordlists.is_empty() {
+        if self.num_markers == 0 || self.lens.is_empty() {
             return None;
         }
         match self.mode {
             AttackMode::Sniper => {
-                let words = &self.wordlists[0];
-                if words.is_empty() || self.sniper_pos >= num_markers {
+                if self.lens[0] == 0 || self.sniper_pos >= self.num_markers {
                     return None;
                 }
-                let mut row = self.defaults.clone();
-                row[self.sniper_pos] = words[self.sniper_word].clone();
+                let row = vec![self.sniper_pos, self.sniper_word];
                 self.sniper_word += 1;
-                if self.sniper_word >= words.len() {
+                if self.sniper_word >= self.lens[0] {
                     self.sniper_word = 0;
                     self.sniper_pos += 1;
                 }
@@ -172,9 +172,7 @@ impl Iterator for PayloadIter {
                 if self.pitch_idx >= self.pitch_len {
                     return None;
                 }
-                let row = (0..num_markers)
-                    .map(|m| self.wordlists[m][self.pitch_idx].clone())
-                    .collect();
+                let row = vec![self.pitch_idx; self.num_markers];
                 self.pitch_idx += 1;
                 Some(row)
             }
@@ -182,16 +180,14 @@ impl Iterator for PayloadIter {
                 if self.cluster_done {
                     return None;
                 }
-                let row = (0..num_markers)
-                    .map(|m| self.wordlists[m][self.cluster_indices[m]].clone())
-                    .collect();
+                let row = self.cluster_indices.clone();
 
                 // Advance odometer from right to left.
-                let mut pos = num_markers;
+                let mut pos = self.num_markers;
                 while pos > 0 {
                     pos -= 1;
                     self.cluster_indices[pos] += 1;
-                    if self.cluster_indices[pos] < self.wordlists[pos].len() {
+                    if self.cluster_indices[pos] < self.lens[pos] {
                         return Some(row);
                     }
                     self.cluster_indices[pos] = 0;
@@ -203,8 +199,39 @@ impl Iterator for PayloadIter {
     }
 }
 
+/// Resolves iterator indices to borrowed payload bytes without copying the
+/// unchanged defaults or unselected words.
+pub fn resolve_payload_refs<'a>(
+    mode: AttackMode,
+    indices: &[usize],
+    defaults: &'a [Vec<u8>],
+    wordlists: &'a [Vec<Vec<u8>>],
+) -> Vec<&'a [u8]> {
+    match mode {
+        AttackMode::Sniper => defaults
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                if i == indices[0] {
+                    wordlists[0][indices[1]].as_slice()
+                } else {
+                    d.as_slice()
+                }
+            })
+            .collect(),
+        _ => indices
+            .iter()
+            .enumerate()
+            .map(|(m, &wi)| wordlists[m][wi].as_slice())
+            .collect(),
+    }
+}
+
 /// Binary-safe `§...§` marker substitution with `Content-Length` recalculation.
-pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
+pub fn substitute_markers_and_recalc_length(
+    template: &[u8],
+    payloads: &[impl AsRef<[u8]>],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(template.len());
     let mut rest = template;
     let mut idx = 0usize;
@@ -213,7 +240,7 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
         let after_start = &rest[start + MARKER_BYTES.len()..];
         if let Some(end) = find_bytes(after_start, MARKER_BYTES) {
             if let Some(val) = payloads.get(idx) {
-                out.extend_from_slice(val);
+                out.extend_from_slice(val.as_ref());
             }
             idx += 1;
             rest = &after_start[end + MARKER_BYTES.len()..];
@@ -400,6 +427,21 @@ impl ReplayClient {
             }
         };
 
+        // IP-literal hosts bypass PolicyResolver entirely (hyper-util
+        // HttpConnector try_parse fast-path), so enforce the policy here.
+        if !self.allow_private_and_loopback {
+            if let Ok(eff_uri) = uri_str.parse::<Uri>() {
+                if let Some(ip) = eff_uri
+                    .host()
+                    .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                {
+                    if is_disallowed_ip(ip) {
+                        return Err(format!("blocked disallowed destination IP: {ip}"));
+                    }
+                }
+            }
+        }
+
         let mut builder = Request::builder().method(parsed.method).uri(uri_str);
         if let Some(ver) = parsed.version {
             builder = builder.version(ver);
@@ -460,7 +502,7 @@ pub struct FuzzJobSpec {
     pub rate_limit_rps: Option<u32>,
     pub cancel_rx: watch::Receiver<bool>,
     pub pause_rx: watch::Receiver<bool>,
-    pub scope_rules: Vec<crate::storage::ScopeRule>,
+    pub scope_rules: Arc<Vec<crate::storage::ScopeRule>>,
     pub allow_out_of_scope: bool,
 }
 
@@ -540,7 +582,7 @@ impl FuzzerEngine {
             .into_iter()
             .map(|wl| wl.into_iter().map(String::into_bytes).collect())
             .collect();
-        let mut iter = PayloadIter::new(spec.mode, wordlists_bytes, defaults);
+        let mut iter = PayloadIter::with_lens(spec.mode, &wordlists_bytes, defaults.len());
         let total = iter.total_attempts();
 
         let max_in_flight = spec.concurrency.clamp(1, GLOBAL_FUZZER_CONCURRENCY);
@@ -576,7 +618,7 @@ impl FuzzerEngine {
                         }
                     }
                 }
-                let Some(payload_vec) = iter.next() else {
+                let Some(payload_indices) = iter.next() else {
                     break;
                 };
                 let permit = tokio::select! {
@@ -590,11 +632,13 @@ impl FuzzerEngine {
                 let client = self.client.clone();
                 let cas = self.storage.cas().clone();
                 let target = spec.target_url.clone();
-                let raw = substitute_markers_and_recalc_length(&spec.template, &payload_vec);
+                let payload_refs =
+                    resolve_payload_refs(spec.mode, &payload_indices, &defaults, &wordlists_bytes);
+                let raw = substitute_markers_and_recalc_length(&spec.template, &payload_refs);
                 let run_id = spec.run_id;
                 let scope_rules = spec.scope_rules.clone();
                 let allow_out_of_scope = spec.allow_out_of_scope;
-                let payload_strs: Vec<String> = payload_vec
+                let payload_strs: Vec<String> = payload_refs
                     .iter()
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .collect();
@@ -614,6 +658,8 @@ impl FuzzerEngine {
                                         .target
                                         .get(..8)
                                         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                                let host_hdr =
+                                    crate::proxy::handler::raw_host_header_only(&parsed.headers);
                                 if is_abs {
                                     match parsed.target.parse::<Uri>() {
                                         Ok(u)
@@ -623,7 +669,15 @@ impl FuzzerEngine {
                                                 u.path_and_query()
                                                     .map(|pq| pq.as_str())
                                                     .unwrap_or_else(|| u.path()),
-                                            ) =>
+                                            ) && host_hdr.as_ref().is_none_or(|hh| {
+                                                crate::proxy::handler::is_in_scope(
+                                                    &scope_rules,
+                                                    hh,
+                                                    u.path_and_query()
+                                                        .map(|pq| pq.as_str())
+                                                        .unwrap_or_else(|| u.path()),
+                                                )
+                                            }) =>
                                         {
                                             None
                                         }
@@ -647,7 +701,13 @@ impl FuzzerEngine {
                                         &scope_rules,
                                         &host,
                                         &eff_path,
-                                    ) {
+                                    ) && host_hdr.as_ref().is_none_or(|hh| {
+                                        crate::proxy::handler::is_in_scope(
+                                            &scope_rules,
+                                            hh,
+                                            &eff_path,
+                                        )
+                                    }) {
                                         None
                                     } else {
                                         Some(
@@ -850,16 +910,26 @@ mod tests {
         assert_eq!(defaults, vec![b"admin".to_vec(), b"secret".to_vec()]);
 
         let wl = vec![vec![b"bob".to_vec(), b"alice".to_vec()]];
-        let sniper: Vec<Vec<Vec<u8>>> =
-            PayloadIter::new(AttackMode::Sniper, wl, defaults).collect();
+        let indices: Vec<Vec<usize>> =
+            PayloadIter::with_lens(AttackMode::Sniper, &wl, defaults.len()).collect();
         // 2 markers * 2 words = 4 combinations, one position at a time
-        assert_eq!(sniper.len(), 4);
+        assert_eq!(indices.len(), 4);
+        let sniper: Vec<Vec<Vec<u8>>> = indices
+            .iter()
+            .map(|idx| {
+                resolve_payload_refs(AttackMode::Sniper, idx, &defaults, &wl)
+                    .iter()
+                    .map(|b| b.to_vec())
+                    .collect()
+            })
+            .collect();
         assert_eq!(sniper[0], vec![b"bob".to_vec(), b"secret".to_vec()]);
         assert_eq!(sniper[1], vec![b"alice".to_vec(), b"secret".to_vec()]);
         assert_eq!(sniper[2], vec![b"admin".to_vec(), b"bob".to_vec()]);
         assert_eq!(sniper[3], vec![b"admin".to_vec(), b"alice".to_vec()]);
 
-        let substituted = substitute_markers_and_recalc_length(tpl, &sniper[0]);
+        let first_refs = resolve_payload_refs(AttackMode::Sniper, &indices[0], &defaults, &wl);
+        let substituted = substitute_markers_and_recalc_length(tpl, &first_refs);
         assert!(substituted.ends_with(b"user=bob&pass=secret&bin=\x00\xFF"));
         assert!(find_bytes(&substituted, b"Content-Length: 27\r\n").is_some());
     }

@@ -86,7 +86,7 @@ Measured on Linux `x86_64` (`N = 2000` mixed plain and gzip-compressed 512B `BLA
 * [Migration Guide (`v1.0.x` → `v1.1.0`)](MIGRATION.md)
 * [Changelog](CHANGELOG.md)
 
-## Apache Parquet Schema (`schema_version = "2"`)
+## Apache Parquet Schema (`schema_version = "3"`)
 
 Exports are atomic Zstd-compressed Parquet files accompanied by `<out>.manifest.json` (`schema_version`, `rows_exported`, `row_groups_flushed`, `parquet_blake3`, `redacted_headers`) and readable directly by DuckDB, Polars, or Python:
-`id`, `ts_ms`, `source`, `run_id`, `protocol`, `host`, `method`, `path`, `status`, `latency_ms`, `req_headers_json`, `resp_headers_json`, `req_body`, `resp_body`, `req_blob_hash`, `resp_blob_hash`, `payload_json`, `error_text`, `tags_json`, `is_truncated`, `capture_state`.
+`id`, `ts_ms`, `source`, `run_id`, `protocol`, `host`, `method`, `path`, `status`, `latency_ms`, `req_headers_json`, `resp_headers_json`, `req_body`, `resp_body`, `req_blob_hash`, `resp_blob_hash`, `payload_json`, `error_text`, `is_truncated`, `capture_state`.

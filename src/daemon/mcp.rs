@@ -33,7 +33,7 @@ pub async fn run_mcp_stdio(
     allow_private_targets: bool,
     allow_out_of_scope: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let storage = StorageEngine::open_without_recovery(data_dir)?;
+    let storage = StorageEngine::open_readonly(data_dir)?;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();

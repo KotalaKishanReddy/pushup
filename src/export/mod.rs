@@ -57,10 +57,10 @@ pub struct ExportStats {
     pub row_groups_flushed: usize,
 }
 
-/// Builds the 21-column Arrow `Schema` with `schema_version = "2"` metadata.
+/// Builds the 20-column Arrow `Schema` with `schema_version = "3"` metadata.
 pub fn export_arrow_schema() -> Arc<Schema> {
     let mut meta = HashMap::new();
-    meta.insert("schema_version".to_owned(), "2".to_owned());
+    meta.insert("schema_version".to_owned(), "3".to_owned());
 
     Arc::new(Schema::new_with_metadata(
         vec![
@@ -82,7 +82,6 @@ pub fn export_arrow_schema() -> Arc<Schema> {
             Field::new("resp_blob_hash", DataType::LargeUtf8, true),
             Field::new("payload_json", DataType::LargeUtf8, true),
             Field::new("error_text", DataType::LargeUtf8, true),
-            Field::new("tags_json", DataType::LargeUtf8, true),
             Field::new("is_truncated", DataType::Boolean, false),
             Field::new("capture_state", DataType::LargeUtf8, false),
         ],
@@ -118,7 +117,6 @@ struct ExportRow {
     resp_blob_hash: Option<String>,
     payload_json: Option<String>,
     error_text: Option<String>,
-    tags_json: Option<String>,
     is_truncated: bool,
     capture_state: String,
 }
@@ -214,7 +212,7 @@ impl ParquetExporter {
         let manifest_path =
             Path::new(&format!("{}.manifest.json", out_path.display())).to_path_buf();
         let manifest = serde_json::json!({
-            "schema_version": "2",
+            "schema_version": "3",
             "rows_exported": stats.rows_exported,
             "row_groups_flushed": stats.row_groups_flushed,
             "parquet_blake3": parquet_blake3,
@@ -248,6 +246,8 @@ impl ParquetExporter {
         writer: &mut ArrowWriter<File>,
         stats: &mut ExportStats,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = Connection::open(storage.db_path())?;
+        configure_connection(&conn)?;
         let mut last_id = 0i64;
         loop {
             storage.upsert_export_lease(
@@ -255,7 +255,7 @@ impl ParquetExporter {
                 crate::storage::gc::current_time_ms() + EXPORT_LEASE_TTL_MS,
             )?;
 
-            let mut chunk = Self::fetch_chunk(storage, is_proxy, last_id)?;
+            let mut chunk = Self::fetch_chunk(&conn, is_proxy, last_id)?;
             if chunk.is_empty() {
                 break;
             }
@@ -321,17 +321,15 @@ impl ParquetExporter {
     }
 
     fn fetch_chunk(
-        storage: &StorageEngine,
+        conn: &Connection,
         is_proxy: bool,
         last_id: i64,
     ) -> rusqlite::Result<Vec<ExportRow>> {
-        let conn = Connection::open(storage.db_path())?;
-        configure_connection(&conn)?;
         if is_proxy {
             let mut stmt = conn.prepare(
                 "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
                         req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash,
-                        is_truncated, tags_json, capture_state, error_text
+                        is_truncated, capture_state, error_text
                  FROM requests WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
             )?;
             let rows = stmt
@@ -352,10 +350,9 @@ impl ParquetExporter {
                         req_blob_hash: r.get(10)?,
                         resp_blob_hash: r.get(11)?,
                         payload_json: None,
-                        error_text: r.get(15)?,
-                        tags_json: Some(r.get(13)?),
+                        error_text: r.get(14)?,
                         is_truncated: r.get::<_, i64>(12)? != 0,
-                        capture_state: r.get(14)?,
+                        capture_state: r.get(13)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -390,7 +387,6 @@ impl ParquetExporter {
                         resp_blob_hash: r.get(6)?,
                         payload_json: Some(r.get(3)?),
                         error_text,
-                        tags_json: None,
                         is_truncated: false,
                         capture_state,
                     })
@@ -442,7 +438,6 @@ struct BatchAccumulator {
     resp_blob_hash: LargeStringBuilder,
     payload_json: LargeStringBuilder,
     error_text: LargeStringBuilder,
-    tags_json: LargeStringBuilder,
     is_truncated: BooleanBuilder,
     capture_state: LargeStringBuilder,
 }
@@ -469,7 +464,6 @@ impl BatchAccumulator {
             resp_blob_hash: LargeStringBuilder::new(),
             payload_json: LargeStringBuilder::new(),
             error_text: LargeStringBuilder::new(),
-            tags_json: LargeStringBuilder::new(),
             is_truncated: BooleanBuilder::new(),
             capture_state: LargeStringBuilder::new(),
         }
@@ -497,7 +491,6 @@ impl BatchAccumulator {
             .append_option(r.resp_blob_hash.as_deref());
         self.payload_json.append_option(r.payload_json.as_deref());
         self.error_text.append_option(r.error_text.as_deref());
-        self.tags_json.append_option(r.tags_json.as_deref());
         self.is_truncated.append_value(r.is_truncated);
         self.capture_state.append_value(&r.capture_state);
     }
@@ -524,7 +517,6 @@ impl BatchAccumulator {
                 Arc::new(self.resp_blob_hash.finish()),
                 Arc::new(self.payload_json.finish()),
                 Arc::new(self.error_text.finish()),
-                Arc::new(self.tags_json.finish()),
                 Arc::new(self.is_truncated.finish()),
                 Arc::new(self.capture_state.finish()),
             ],

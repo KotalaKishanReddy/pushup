@@ -155,36 +155,6 @@ impl CasStore {
         }
     }
 
-    /// Atomically promotes a pre-compressed Zstd temporary file into the sharded CAS directory.
-    pub fn promote_temp_zst(&self, tmp_path: &Path, hash_hex: &str) -> io::Result<()> {
-        let dest = self.blob_path(hash_hex)?;
-        if dest.exists() {
-            touch_blob(&dest);
-            let _ = fs::remove_file(tmp_path);
-            return Ok(());
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::rename(tmp_path, &dest) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                touch_blob(&dest);
-                let _ = fs::remove_file(tmp_path);
-                Ok(())
-            }
-            Err(e) => {
-                if dest.exists() {
-                    touch_blob(&dest);
-                    let _ = fs::remove_file(tmp_path);
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-
     /// Reads and decompresses a stored blob by its BLAKE3 hex digest.
     pub fn read_bytes(&self, hash_hex: &str) -> io::Result<Vec<u8>> {
         let path = self.blob_path(hash_hex)?;

@@ -24,9 +24,9 @@ use self::handler::{
     apply_body_rules, apply_header_rules, build_tls_client_config,
     bytes_and_trailers_to_hudsucker_body, enforce_ssrf_connect_ws_policy, is_in_scope,
     is_loop_target, is_loopback_or_link_local, parse_edited_request, parse_edited_response,
-    serialize_request_wire, serialize_response_wire, try_buffer_body_capped, ChainedBody,
-    InterceptDecision, InterceptState, MatchReplaceBudget, PendingInterceptInfo, PolicyResolver,
-    MATCH_REPLACE_MAX_BODY_BYTES,
+    serialize_request_wire, serialize_response_wire, strip_hop_by_hop_headers,
+    try_buffer_body_capped, ChainedBody, InterceptDecision, InterceptState, MatchReplaceBudget,
+    PendingInterceptInfo, PolicyResolver, MATCH_REPLACE_MAX_BODY_BYTES,
 };
 pub use self::persistence::{PersistenceConfig, CAS_PERSIST_CONCURRENCY, CAS_PERSIST_WORKERS};
 use self::persistence::{PersistenceJob, PersistencePipeline};
@@ -355,6 +355,23 @@ impl HttpHandler for PushupHttpHandler {
         if *req.method() == hyper::Method::CONNECT || is_ws_upgrade {
             self.in_flight = None;
             return req.into();
+        }
+
+        // Strip proxy credentials and hop-by-hop headers before forwarding
+        // (unedited path; edited path strips again with Content-Length
+        // recalculation). Content-Length is preserved here because the
+        // original body framing is forwarded unchanged.
+        {
+            let stripped: HeaderMap = strip_hop_by_hop_headers(
+                req.headers()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                false,
+            )
+            .into_iter()
+            .collect();
+            *req.headers_mut() = stripped;
         }
 
         let host = req

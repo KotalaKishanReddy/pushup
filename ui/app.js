@@ -373,10 +373,19 @@ async function loadFuzzerResults(runId) {
 }
 
 async function connectWebSocket() {
-  const res = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
-  if (!res.ok) return;
-  const { ticket } = await res.json();
-  if (!ticket) return;
+  let ticket = null;
+  try {
+    const res = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
+    if (res.ok) {
+      ({ ticket } = await res.json());
+    }
+  } catch {
+    ticket = null;
+  }
+  if (!ticket) {
+    setTimeout(connectWebSocket, 3000);
+    return;
+  }
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${window.location.host}/api/ws?ticket=${encodeURIComponent(ticket)}`);
@@ -466,15 +475,21 @@ document.getElementById('btn-history-delete').addEventListener('click', async ()
 });
 
 document.getElementById('btn-replay-send').addEventListener('click', async () => {
-  const raw = document.getElementById('replay-raw').value;
-  const target_url = document.getElementById('replay-url').value;
-  const allow_out_of_scope = document.getElementById('replay-allow-oos').checked;
-  const res = await apiFetch('/api/replay', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target_url, raw_request_b64: b64EncodeUtf8(raw), allow_out_of_scope }),
-  });
-  document.getElementById('replay-output').textContent = await res.text();
+  const btn = document.getElementById('btn-replay-send');
+  btn.disabled = true;
+  try {
+    const raw = document.getElementById('replay-raw').value;
+    const target_url = document.getElementById('replay-url').value;
+    const allow_out_of_scope = document.getElementById('replay-allow-oos').checked;
+    const res = await apiFetch('/api/replay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_url, raw_request_b64: b64EncodeUtf8(raw), allow_out_of_scope }),
+    });
+    document.getElementById('replay-output').textContent = await res.text();
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById('btn-save-intercept').addEventListener('click', async () => {
@@ -498,6 +513,9 @@ document.getElementById('btn-save-intercept').addEventListener('click', async ()
 });
 
 document.getElementById('btn-fuzz-start').addEventListener('click', async () => {
+  const startBtn = document.getElementById('btn-fuzz-start');
+  if (startBtn.disabled) return;
+  startBtn.disabled = true;
   const name = document.getElementById('fuzz-name').value || 'fuzz-run';
   const target_url = document.getElementById('fuzz-url').value;
   const mode = document.getElementById('fuzz-mode').value;
@@ -540,6 +558,7 @@ document.getElementById('btn-fuzz-start').addEventListener('click', async () => 
   });
   if (!res.ok) {
     document.getElementById('fuzz-status').textContent = `Error ${res.status}: ${await res.text()}`;
+    startBtn.disabled = false;
     return;
   }
   const data = await res.json();
@@ -549,6 +568,7 @@ document.getElementById('btn-fuzz-start').addEventListener('click', async () => 
   document.getElementById('btn-fuzz-resume').disabled = false;
   document.getElementById('btn-fuzz-refresh').disabled = false;
   document.getElementById('fuzz-status').textContent = `Run #${activeFuzzRunId}: started`;
+  startBtn.disabled = false;
 });
 
 document.getElementById('btn-fuzz-pause').addEventListener('click', async () => {

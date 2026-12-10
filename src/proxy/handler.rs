@@ -200,6 +200,37 @@ pub async fn try_buffer_body_capped(
     Ok((buf, trailers))
 }
 
+/// Compiled-regex caches keyed by pattern text. Rule patterns come from the
+/// authenticated operator (finite set), so unbounded-growth risk is minimal;
+/// compilation happens once per distinct pattern instead of per request.
+static SCOPE_RE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Option<Regex>>>>,
+> = std::sync::OnceLock::new();
+
+fn compiled_scope_re(pattern: &str) -> std::sync::Arc<Option<Regex>> {
+    let cache =
+        SCOPE_RE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    guard
+        .entry(pattern.to_owned())
+        .or_insert_with(|| std::sync::Arc::new(Regex::new(pattern).ok()))
+        .clone()
+}
+
+static BYTES_RE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Option<BytesRegex>>>>,
+> = std::sync::OnceLock::new();
+
+fn compiled_bytes_re(pattern: &str) -> std::sync::Arc<Option<BytesRegex>> {
+    let cache =
+        BYTES_RE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    guard
+        .entry(pattern.to_owned())
+        .or_insert_with(|| std::sync::Arc::new(BytesRegex::new(pattern).ok()))
+        .clone()
+}
+
 /// Checks whether a target `(host, path)` is in-scope given `scope_rules`.
 /// Empty ruleset = everything in scope; `exclude` overrides `include`.
 pub fn is_in_scope(rules: &[ScopeRule], host: &str, path: &str) -> bool {
@@ -212,11 +243,11 @@ pub fn is_in_scope(rules: &[ScopeRule], host: &str, path: &str) -> bool {
 
     for rule in &enabled {
         let matched = if rule.is_regex {
-            match Regex::new(&rule.pattern) {
-                Ok(re) => re.is_match(&target),
+            match compiled_scope_re(&rule.pattern).as_ref() {
+                Some(re) => re.is_match(&target),
                 // Fail closed: a broken exclude must exclude (block capture),
                 // a broken include simply never matches (already fail-closed).
-                Err(_) => !rule.include,
+                None => !rule.include,
             }
         } else {
             target.contains(&rule.pattern)
@@ -555,7 +586,8 @@ pub fn try_replace_bytes_capped(
 ) -> Option<Vec<u8>> {
     if is_regex {
         let pat_str = std::str::from_utf8(pattern).ok()?;
-        let Ok(re) = BytesRegex::new(pat_str) else {
+        let compiled = compiled_bytes_re(pat_str);
+        let Some(re) = compiled.as_ref() else {
             return Some(input.to_vec());
         };
         let mut out = Vec::with_capacity(input.len().min(max_bytes));
@@ -826,8 +858,9 @@ pub fn parse_raw_http_request(
 
 /// Drops hop-by-hop headers (including `Connection`-nominated fields and
 /// proxy credentials) from an edited message before forwarding.
-fn strip_hop_by_hop_headers(
+pub(crate) fn strip_hop_by_hop_headers(
     headers: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+    strip_content_length: bool,
 ) -> Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)> {
     const HOP: &[&str] = &[
         "connection",
@@ -839,7 +872,6 @@ fn strip_hop_by_hop_headers(
         "trailer",
         "transfer-encoding",
         "upgrade",
-        "content-length",
     ];
     let mut nominated: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (name, value) in &headers {
@@ -855,9 +887,30 @@ fn strip_hop_by_hop_headers(
         .into_iter()
         .filter(|(n, _)| {
             let l = n.as_str();
-            !HOP.contains(&l) && !nominated.contains(l)
+            !(HOP.contains(&l)
+                || nominated.contains(l)
+                || (strip_content_length && l == "content-length"))
         })
         .collect()
+}
+
+/// Host header value (port stripped, lowercased) from a parsed raw request, if present.
+pub(crate) fn raw_host_header_only(
+    headers: &[(hyper::header::HeaderName, hyper::header::HeaderValue)],
+) -> Option<String> {
+    let v = headers
+        .iter()
+        .find(|(n, _)| n.as_str() == "host")?
+        .1
+        .to_str()
+        .ok()?
+        .trim();
+    let host = if v.starts_with('[') {
+        v.trim_start_matches('[').split(']').next().unwrap_or(v)
+    } else {
+        v.split(':').next().unwrap_or(v)
+    };
+    Some(host.to_ascii_lowercase())
 }
 
 /// Strictly parses an edited raw HTTP request, preserving `orig_uri` scheme/authority, sanitizing
@@ -900,7 +953,7 @@ pub fn parse_edited_request(
         .method(parsed.method)
         .uri(new_uri)
         .version(parsed.version.unwrap_or(default_version));
-    for (hn, hv) in strip_hop_by_hop_headers(parsed.headers) {
+    for (hn, hv) in strip_hop_by_hop_headers(parsed.headers, true) {
         builder = builder.header(hn, hv);
     }
     if !parsed.body.is_empty() {
@@ -970,7 +1023,7 @@ pub fn parse_edited_response(
             .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
         resp_headers.push((hn, hv));
     }
-    for (hn, hv) in strip_hop_by_hop_headers(resp_headers) {
+    for (hn, hv) in strip_hop_by_hop_headers(resp_headers, true) {
         builder = builder.header(hn, hv);
     }
     builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());

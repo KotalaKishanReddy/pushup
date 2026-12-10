@@ -130,6 +130,45 @@ fn resolve_data_dir(custom: Option<PathBuf>) -> PathBuf {
     })
 }
 
+/// Single-instance guard for the daemon: one live process per data dir.
+/// The lock file is removed on graceful exit (Drop); after a crash the
+/// operator deletes it manually (the error message says so).
+struct DataDirLock {
+    path: PathBuf,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_data_dir_lock(
+    data_dir: &std::path::Path,
+) -> Result<DataDirLock, Box<dyn std::error::Error + Send + Sync>> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("pushup.lock");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", std::process::id());
+            Ok(DataDirLock { path })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "pushup data directory {} is already in use by another pushup process \
+             (lock file {} exists; delete it only if no pushup process is running)",
+            data_dir.display(),
+            path.display()
+        )
+        .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
@@ -166,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
 
             let dir = resolve_data_dir(data_dir);
+            let _data_lock = acquire_data_dir_lock(&dir)?;
             let (ws_tx, _) = broadcast::channel(256);
             let mode = match capture_mode {
                 CliCaptureMode::Balanced => CaptureMode::Balanced,
@@ -389,18 +429,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let cutoff_ms = ((pushup::storage::gc::current_time_ms() as i128)
                 - (keep_days as i128) * 24 * 60 * 60 * 1000)
                 .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-            let conn = rusqlite::Connection::open(storage.db_path())?;
+            let mut conn = rusqlite::Connection::open(storage.db_path())?;
             pushup::storage::configure_connection_for_mode(&conn, storage.capture_mode())?;
-            let deleted = conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE fuzz_runs SET template_req_id = NULL
+                 WHERE template_req_id IN (SELECT id FROM requests WHERE ts_ms < ?1)",
+                rusqlite::params![cutoff_ms],
+            )?;
+            let deleted = tx.execute(
                 "DELETE FROM requests WHERE ts_ms < ?1",
                 rusqlite::params![cutoff_ms],
             )?;
+            tx.commit()?;
             println!("Pruned {deleted} request records older than {keep_days} days");
         }
         Commands::Status { data_dir } => {
             let dir = resolve_data_dir(data_dir);
             let db_path = dir.join("pushup.db");
-            let storage = StorageEngine::open_without_recovery(&dir)?;
+            let storage = StorageEngine::open_readonly(&dir)?;
             let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
                 + std::fs::metadata(format!("{}-wal", db_path.display()))
                     .map(|m| m.len())

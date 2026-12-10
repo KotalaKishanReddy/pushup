@@ -136,8 +136,15 @@ async fn cas_read_bytes_capped_bounds_preview_memory() {
 fn lazy_sniper_defaults_and_binary_substitution() {
     let defaults = vec![b"10".to_vec(), b"20".to_vec()];
     let wordlists = vec![vec![b"a".to_vec(), b"b".to_vec()]];
-    let iter = PayloadIter::new(AttackMode::Sniper, wordlists, defaults);
-    let combos: Vec<Vec<Vec<u8>>> = iter.collect();
+    let iter = PayloadIter::with_lens(AttackMode::Sniper, &wordlists, defaults.len());
+    let combos: Vec<Vec<Vec<u8>>> = iter
+        .map(|idx| {
+            pushup::fuzzer::resolve_payload_refs(AttackMode::Sniper, &idx, &defaults, &wordlists)
+                .iter()
+                .map(|b| b.to_vec())
+                .collect()
+        })
+        .collect();
     assert_eq!(
         combos,
         vec![
@@ -283,7 +290,7 @@ async fn migration_v1_to_v2_backfills_truncated_capture_state() {
             Ok((ver, state))
         })
         .unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
     assert_eq!(state, "truncated");
 }
 
@@ -315,7 +322,7 @@ async fn migration_v2_to_v3_allows_completed_with_errors_preserving_fk() {
     let ver: i64 = engine
         .with_reader(0, |c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
         .unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
 
     let fuzzer = pushup::fuzzer::FuzzerEngine::new(
         std::sync::Arc::new(engine),
@@ -419,7 +426,7 @@ async fn parquet_export_redacts_headers_and_writes_manifest() {
     let manifest_path = dir.path().join("redacted.parquet.manifest.json");
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(manifest["schema_version"], "2");
+    assert_eq!(manifest["schema_version"], "3");
     assert_eq!(manifest["rows_exported"], 1);
     assert!(manifest["parquet_blake3"].as_str().unwrap().len() == 64);
 }

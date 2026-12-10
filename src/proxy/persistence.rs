@@ -146,7 +146,7 @@ impl PersistencePipeline {
             let storage_clone = storage.clone();
             let metrics_clone = metrics.clone();
             let notify_clone = space_notify.clone();
-            let durable_fsync = config.durable_fsync;
+            let capture_mode = config.capture_mode;
             let handle = std::thread::Builder::new()
                 .name(format!("pushup-cas-{idx}"))
                 .spawn(move || {
@@ -155,7 +155,7 @@ impl PersistencePipeline {
                         storage_clone,
                         metrics_clone,
                         notify_clone,
-                        durable_fsync,
+                        capture_mode,
                     );
                 })
                 .map_err(|e| format!("failed to spawn CAS worker {idx}: {e}"))?;
@@ -510,8 +510,9 @@ fn worker_loop(
     storage: Arc<StorageEngine>,
     metrics: Arc<TeeMetrics>,
     space_notify: Arc<Notify>,
-    durable_fsync: bool,
+    capture_mode: CaptureMode,
 ) {
+    let durable_fsync = capture_mode == CaptureMode::Durable;
     let mut compressor =
         zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("valid zstd compression level");
     let mut scratch = Vec::with_capacity(64 * 1024);
@@ -602,14 +603,31 @@ fn worker_loop(
         };
 
         let db_start = Instant::now();
-        let db_res = storage.ingest().send_capture_ack_blocking(
-            record,
-            job.req_mime,
-            job.req_encoding,
-            job.resp_mime,
-            job.resp_encoding,
-            req_out.len + resp_out.len + 256,
-        );
+        // Best-effort: never block the worker on DB acknowledgement; shed
+        // the record (counted below) when the ingest queue is saturated.
+        let db_res = if capture_mode == CaptureMode::BestEffort {
+            if storage.ingest().try_send_capture(
+                record,
+                job.req_mime,
+                job.req_encoding,
+                job.resp_mime,
+                job.resp_encoding,
+                req_out.len + resp_out.len + 256,
+            ) {
+                Ok(())
+            } else {
+                Err("ingest saturated or closed (best-effort drop)".to_owned())
+            }
+        } else {
+            storage.ingest().send_capture_ack_blocking(
+                record,
+                job.req_mime,
+                job.req_encoding,
+                job.resp_mime,
+                job.resp_encoding,
+                req_out.len + resp_out.len + 256,
+            )
+        };
         metrics
             .database_commit_duration_ms_total
             .fetch_add(db_start.elapsed().as_millis() as u64, Ordering::Relaxed);

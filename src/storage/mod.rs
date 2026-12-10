@@ -18,6 +18,7 @@ const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_v1_0_2.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_v1_0_3.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_v1_1_0.sql");
+const MIGRATION_005: &str = include_str!("migrations/005_drop_tags.sql");
 
 /// Persistence durability mode for passive traffic captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -117,7 +118,6 @@ pub struct CaptureSummary {
     pub capture_state: CaptureState,
     #[serde(default)]
     pub error_text: Option<String>,
-    pub tags_json: String,
 }
 
 /// Fuzzer run status enum persisted in `fuzz_runs.status`.
@@ -180,6 +180,7 @@ pub struct MatchReplaceRule {
 pub struct StorageEngine {
     db_path: PathBuf,
     capture_mode: CaptureMode,
+    readonly: bool,
     cas: CasStore,
     ingest: IngestHandle,
     readers: Vec<Arc<Mutex<Connection>>>,
@@ -210,7 +211,7 @@ impl StorageEngine {
         ws_tx: Option<broadcast::Sender<String>>,
         capture_mode: CaptureMode,
     ) -> rusqlite::Result<Self> {
-        Self::open_inner(data_dir, ws_tx, capture_mode, true)
+        Self::open_inner(data_dir, ws_tx, capture_mode, true, false)
     }
 
     /// Opens `StorageEngine` without crash-recovery side effects: leftover
@@ -218,7 +219,14 @@ impl StorageEngine {
     /// maintenance openers (status/export/gc/mcp/prune) that may run while a
     /// daemon owns the data dir.
     pub fn open_without_recovery(data_dir: &Path) -> rusqlite::Result<Self> {
-        Self::open_inner(data_dir, None, CaptureMode::Balanced, false)
+        Self::open_inner(data_dir, None, CaptureMode::Balanced, false, false)
+    }
+
+    /// Opens a read-only inspection engine: migrations and FK check run, but
+    /// no writer actor, FTS worker, or extra reader threads are spawned.
+    /// For `status` and MCP read paths that may run beside a live daemon.
+    pub fn open_readonly(data_dir: &Path) -> rusqlite::Result<Self> {
+        Self::open_inner(data_dir, None, CaptureMode::Balanced, false, true)
     }
 
     fn open_inner(
@@ -226,6 +234,7 @@ impl StorageEngine {
         ws_tx: Option<broadcast::Sender<String>>,
         capture_mode: CaptureMode,
         recover_interrupted_runs: bool,
+        readonly: bool,
     ) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
@@ -247,13 +256,13 @@ impl StorageEngine {
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
         let version: i64 = init_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 4 {
+        if version > 5 {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 0,
                 rusqlite::types::Type::Integer,
                 Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("unsupported database schema version {version} (max supported: 4)"),
+                    format!("unsupported database schema version {version} (max supported: 5)"),
                 )),
             ));
         }
@@ -275,6 +284,9 @@ impl StorageEngine {
         }
         if version < 4 {
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_004}\nCOMMIT;"))?;
+        }
+        if version < 5 {
+            init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_005}\nCOMMIT;"))?;
         }
         // FK integrity is verified on EVERY open (not only the migrating
         // one): a violation left behind by a failed first open must keep
@@ -303,10 +315,22 @@ impl StorageEngine {
         configure_connection_for_mode(&init_conn, capture_mode)?;
         drop(init_conn);
 
-        let runtime = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx, capture_mode)?;
+        let (ingest_handle, writer_thread, fts_shutdown_tx, fts_task) = if readonly {
+            let (fts_shutdown_tx, _) = watch::channel(false);
+            (IngestHandle::disconnected(), None, fts_shutdown_tx, None)
+        } else {
+            let runtime = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx, capture_mode)?;
+            (
+                runtime.handle,
+                Some(runtime.writer_thread),
+                runtime.fts_shutdown_tx,
+                runtime.fts_task,
+            )
+        };
 
-        let mut readers = Vec::with_capacity(2);
-        for _ in 0..2 {
+        let reader_count = if readonly { 1 } else { 2 };
+        let mut readers = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
             let r = Connection::open(&db_path)?;
             configure_connection_for_mode(&r, capture_mode)?;
             readers.push(Arc::new(Mutex::new(r)));
@@ -315,12 +339,13 @@ impl StorageEngine {
         Ok(Self {
             db_path,
             capture_mode,
+            readonly,
             cas,
-            ingest: runtime.handle,
+            ingest: ingest_handle,
             readers,
-            _writer_thread: Mutex::new(Some(runtime.writer_thread)),
-            fts_shutdown_tx: runtime.fts_shutdown_tx,
-            fts_task: Mutex::new(runtime.fts_task),
+            _writer_thread: Mutex::new(writer_thread),
+            fts_shutdown_tx,
+            fts_task: Mutex::new(fts_task),
             is_shutdown: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
         })
@@ -335,6 +360,10 @@ impl StorageEngine {
             } else {
                 Err("storage shutdown already in progress".to_owned())
             };
+        }
+        if self.readonly {
+            self.shutdown_done.store(true, Ordering::Release);
+            return Ok(());
         }
         self.ingest.close_admission();
         let mut flush_res = self.ingest.flush().await;
@@ -378,6 +407,47 @@ impl StorageEngine {
         } else {
             Ok(())
         };
+        // Backfill FTS jobs shed after the FTS worker exited (late captures
+        // committed by flush #2). Writer is stopped, so use a direct conn.
+        let shed: Vec<(String, Option<String>, Option<String>)> = {
+            let mut guard = self
+                .ingest
+                .metrics()
+                .fts_shed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if !shed.is_empty() {
+            if let Ok(conn) = Connection::open(&self.db_path) {
+                let _ = configure_connection_for_mode(&conn, self.capture_mode);
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (hash, enc, mime) in shed {
+                    if !seen.insert(hash.clone()) {
+                        continue;
+                    }
+                    let rowid: Option<i64> = conn
+                        .query_row(
+                            "SELECT rowid FROM blobs WHERE hash = ?1",
+                            params![hash],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .ok();
+                    let Some(rowid) = rowid else { continue };
+                    let Ok(raw) = self.cas.read_bytes(&hash) else {
+                        continue;
+                    };
+                    if let Some(text) =
+                        cas::extract_indexable_text(&raw, enc.as_deref(), mime.as_deref())
+                    {
+                        let _ = conn.execute(
+                            "INSERT OR IGNORE INTO blobs_fts (rowid, blob_hash, body_text) VALUES (?1, ?2, ?3)",
+                            params![rowid, hash, text],
+                        );
+                    }
+                }
+            }
+        }
         self.shutdown_done.store(true, Ordering::Release);
         flush_res?;
         join_res

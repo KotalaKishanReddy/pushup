@@ -80,9 +80,27 @@ impl AuthState {
         bind_host: Option<String>,
     ) -> std::io::Result<(Self, String)> {
         fs::create_dir_all(data_dir)?;
-        let bearer_token = random_hex(32)?;
         let token_path = data_dir.join("auth.token");
-        write_secret_file(&token_path, bearer_token.as_bytes())?;
+        // Keep the token consistent across restarts: load a valid existing
+        // token instead of rotating it on every start.
+        let bearer_token = match fs::read_to_string(&token_path) {
+            Ok(existing)
+                if existing.trim().len() == 64
+                    && existing.trim().bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+                }
+                existing.trim().to_owned()
+            }
+            _ => {
+                let fresh = random_hex(32)?;
+                write_secret_file(&token_path, fresh.as_bytes())?;
+                fresh
+            }
+        };
 
         let bootstrap = random_hex(32)?;
         let mut codes = HashMap::new();
@@ -407,6 +425,15 @@ mod tests {
         let ticket = auth.issue_ws_ticket().await.unwrap();
         assert!(auth.consume_ws_ticket(&ticket).await);
         assert!(!auth.consume_ws_ticket(&ticket).await);
+    }
+
+    #[test]
+    fn auth_token_is_consistent_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth1, _) = AuthState::init(dir.path(), 8081).unwrap();
+        let (auth2, _) = AuthState::init(dir.path(), 8081).unwrap();
+        assert_eq!(auth1.bearer_token, auth2.bearer_token);
+        assert_eq!(auth1.bearer_token.len(), 64);
     }
 
     #[test]

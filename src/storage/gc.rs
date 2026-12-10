@@ -67,10 +67,10 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
     };
 
     if !hashes.is_empty() {
-        for hash in &hashes {
-            let deleted = tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash])?;
-            stats.blobs_removed += deleted;
-        }
+        let placeholders = vec!["?"; hashes.len()].join(", ");
+        let sql = format!("DELETE FROM blobs WHERE hash IN ({placeholders})");
+        let deleted = tx.execute(&sql, rusqlite::params_from_iter(hashes.iter()))?;
+        stats.blobs_removed += deleted;
     }
     tx.commit()?;
 

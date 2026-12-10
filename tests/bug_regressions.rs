@@ -108,8 +108,8 @@ async fn export_fails_loudly_on_corrupt_row_instead_of_dropping_it() {
     let conn = rusqlite::Connection::open(engine.db_path()).unwrap();
     conn.execute(
         "INSERT INTO requests (ts_ms, protocol, host, method, path, status, latency_ms,
-         req_headers_json, is_truncated, tags_json, capture_state)
-         VALUES (1, 'HTTP/1.1', 'a.com', 'GET', '/', 200, 'notanint', '[]', 0, '[]', 'complete')",
+         req_headers_json, is_truncated, capture_state)
+         VALUES (1, 'HTTP/1.1', 'a.com', 'GET', '/', 200, 'notanint', '[]', 0, 'complete')",
         [],
     )
     .unwrap();
@@ -240,7 +240,14 @@ fn secret_files_tighten_preexisting_loose_permissions() {
     assert_eq!(mode, 0o600, "ca.key must be tightened to 0600");
 }
 
-async fn make_app(dir: &std::path::Path) -> (Router, String, String) {
+async fn make_app(
+    dir: &std::path::Path,
+) -> (
+    Router,
+    String,
+    String,
+    Arc<Mutex<HashMap<i64, tokio::sync::watch::Sender<bool>>>>,
+) {
     let (ws_tx, _) = broadcast::channel(16);
     let storage = Arc::new(StorageEngine::open_with_ws(dir, Some(ws_tx.clone())).unwrap());
     let (auth, code) = AuthState::init(dir, 8081).unwrap();
@@ -256,6 +263,8 @@ async fn make_app(dir: &std::path::Path) -> (Router, String, String) {
         storage.clone(),
         ws_tx.clone(),
     );
+    let fuzz_cancels: Arc<Mutex<HashMap<i64, tokio::sync::watch::Sender<bool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let app = build_router(AppState {
         auth,
         storage,
@@ -263,7 +272,7 @@ async fn make_app(dir: &std::path::Path) -> (Router, String, String) {
         replay_client: ReplayClient::new(false),
         insecure: false,
         global_fuzz_sem: Arc::new(Semaphore::new(GLOBAL_FUZZER_CONCURRENCY)),
-        fuzz_cancels: Arc::new(Mutex::new(HashMap::new())),
+        fuzz_cancels: fuzz_cancels.clone(),
         fuzz_pauses: Arc::new(Mutex::new(HashMap::new())),
         fuzz_tracker: FuzzTaskTracker::default(),
         ws_tx,
@@ -296,13 +305,13 @@ async fn make_app(dir: &std::path::Path) -> (Router, String, String) {
         .as_str()
         .unwrap()
         .to_owned();
-    (app, cookie, csrf)
+    (app, cookie, csrf, fuzz_cancels)
 }
 
 #[tokio::test]
 async fn put_scope_rejects_invalid_regex() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, csrf) = make_app(dir.path()).await;
+    let (app, cookie, csrf, _cancels) = make_app(dir.path()).await;
     let res = app
         .oneshot(
             Request::builder()
@@ -325,7 +334,7 @@ async fn put_scope_rejects_invalid_regex() {
 #[tokio::test]
 async fn fuzzer_cancel_unknown_run_is_404() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, csrf) = make_app(dir.path()).await;
+    let (app, cookie, csrf, _cancels) = make_app(dir.path()).await;
     let res = app
         .oneshot(
             Request::builder()
@@ -345,7 +354,7 @@ async fn fuzzer_cancel_unknown_run_is_404() {
 #[tokio::test]
 async fn replay_scope_checks_query_and_relative_targets() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, csrf) = make_app(dir.path()).await;
+    let (app, cookie, csrf, _cancels) = make_app(dir.path()).await;
     // Scope: include loopback host, exclude the exact path+query.
     let res = app
         .clone()
@@ -534,7 +543,7 @@ async fn shutdown_drains_fts_indexing() {
 #[tokio::test]
 async fn history_host_filter_is_literal_not_wildcard() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, _csrf) = make_app(dir.path()).await;
+    let (app, cookie, _csrf, _cancels) = make_app(dir.path()).await;
     // Seed one capture through the app's storage is not accessible here;
     // instead open the same DB and insert via a fresh engine-less connection
     // is unsafe (WAL ok). Use the API-visible storage by seeding via sqlite.
@@ -542,8 +551,8 @@ async fn history_host_filter_is_literal_not_wildcard() {
         let conn = rusqlite::Connection::open(dir.path().join("pushup.db")).unwrap();
         conn.execute(
             "INSERT INTO requests (ts_ms, protocol, host, method, path, status, latency_ms,
-             req_headers_json, is_truncated, tags_json, capture_state)
-             VALUES (1, 'HTTP/1.1', 'example.com', 'GET', '/', 200, 1, '[]', 0, '[]', 'complete')",
+             req_headers_json, is_truncated, capture_state)
+             VALUES (1, 'HTTP/1.1', 'example.com', 'GET', '/', 200, 1, '[]', 0, 'complete')",
             [],
         )
         .unwrap();
@@ -572,13 +581,13 @@ async fn history_host_filter_is_literal_not_wildcard() {
 #[tokio::test]
 async fn history_detail_corrupt_row_is_500_not_404() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, _csrf) = make_app(dir.path()).await;
+    let (app, cookie, _csrf, _cancels) = make_app(dir.path()).await;
     let id = {
         let conn = rusqlite::Connection::open(dir.path().join("pushup.db")).unwrap();
         conn.execute(
             "INSERT INTO requests (ts_ms, protocol, host, method, path, status, latency_ms,
-             req_headers_json, is_truncated, tags_json, capture_state)
-             VALUES (1, 'HTTP/1.1', 'a.com', 'GET', '/', 200, 'abc', '[]', 0, '[]', 'complete')",
+             req_headers_json, is_truncated, capture_state)
+             VALUES (1, 'HTTP/1.1', 'a.com', 'GET', '/', 200, 'abc', '[]', 0, 'complete')",
             [],
         )
         .unwrap();
@@ -774,7 +783,7 @@ fn fresh_database_uses_wal_journal_mode() {
 #[tokio::test]
 async fn replay_scope_pathless_target_url_checked_as_root_path() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, cookie, csrf) = make_app(dir.path()).await;
+    let (app, cookie, csrf, _cancels) = make_app(dir.path()).await;
     let res = app
         .clone()
         .oneshot(
@@ -1143,4 +1152,160 @@ fn mcp_stdio_protocol_smoke() {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn startup_with_occupied_proxy_port_exits_instead_of_hanging() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let ui_port = free_addr().port();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pushup"))
+        .args([
+            "start",
+            "--proxy-port",
+            &occupied_port.to_string(),
+            "--ui-port",
+            &ui_port.to_string(),
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(!status.success(), "occupied proxy port must fail startup");
+                break;
+            }
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "startup hung instead of exiting on bind failure"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn delete_fuzzer_run_with_live_task_returns_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie, csrf, cancels) = make_app(dir.path()).await;
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    cancels.lock().await.insert(4242, tx);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/fuzzer/runs/4242")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::CONFLICT,
+        "deleting a run whose task is still alive must conflict, not delete under it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_private_targets_flag_gates_loopback_replay() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Local upstream the MCP replay will target.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_router =
+        axum::Router::new().route("/hello", axum::routing::get(|| async { "hello_marker" }));
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let run_case = |extra_args: &[&str]| -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pushup"));
+        cmd.arg("mcp")
+            .args(extra_args)
+            .args(["--data-dir"])
+            .arg(dir.path());
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let raw =
+            b64_encode(format!("GET /hello HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n").as_bytes());
+        let target = format!("http://{upstream_addr}/hello");
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "replay_send", "arguments": {"target_url": target, "raw_request_b64": raw}}
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let line = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for MCP replay response");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        v
+    };
+
+    let blocked = run_case(&["--allow-active"]);
+    assert_eq!(
+        blocked["result"]["isError"], true,
+        "blocked case: {blocked}"
+    );
+
+    let allowed = run_case(&["--allow-active", "--allow-private-targets"]);
+    assert_eq!(
+        allowed["result"]["isError"], false,
+        "allowed case: {allowed}"
+    );
+    let text = allowed["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("hello_marker"), "allowed replay body: {text}");
 }

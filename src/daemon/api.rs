@@ -251,14 +251,14 @@ async fn get_history(
     let res = st.storage.with_reader(0, |conn| {
         let mut items = Vec::new();
         let sql = if search_q.trim().is_empty() {
-            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, tags_json, capture_state, error_text
+            "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, capture_state, error_text
              FROM requests
              WHERE id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
                AND (?2 = '' OR host LIKE '%' || ?2 || '%' ESCAPE '\\')
                AND (?3 IS NULL OR status = ?3)
              ORDER BY id DESC LIMIT ?4"
         } else if is_fts {
-            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json, r.capture_state, r.error_text
+            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.capture_state, r.error_text
              FROM requests r
              WHERE r.id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
                AND (?2 = '' OR r.host LIKE '%' || ?2 || '%' ESCAPE '\\')
@@ -269,7 +269,7 @@ async fn get_history(
                )
              ORDER BY r.id DESC LIMIT ?4"
         } else {
-            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json, r.capture_state, r.error_text
+            "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.capture_state, r.error_text
              FROM requests r
              WHERE r.id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
                AND (?2 = '' OR r.host LIKE '%' || ?2 || '%' ESCAPE '\\')
@@ -285,7 +285,7 @@ async fn get_history(
 
         let mut stmt = conn.prepare(sql)?;
         let mapper = |r: &rusqlite::Row| -> rusqlite::Result<CaptureSummary> {
-            let state_str: String = r.get(10)?;
+            let state_str: String = r.get(9)?;
             Ok(CaptureSummary {
                 id: r.get(0)?,
                 ts_ms: r.get(1)?,
@@ -297,8 +297,7 @@ async fn get_history(
                 latency_ms: r.get(7)?,
                 is_truncated: r.get::<_, i64>(8)? != 0,
                 capture_state: CaptureState::from_db(&state_str),
-                error_text: r.get(11)?,
-                tags_json: r.get(9)?,
+                error_text: r.get(10)?,
             })
         };
 
@@ -398,11 +397,11 @@ async fn get_history_detail(
     let row = st.storage.with_reader(0, |conn| {
         conn.query_row(
             "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
-                    req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, tags_json, capture_state, error_text
+                    req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash, is_truncated, capture_state, error_text
              FROM requests WHERE id = ?1",
             params![id],
             |r| {
-                let state_str: String = r.get(14)?;
+                let state_str: String = r.get(13)?;
                 Ok((
                     serde_json::json!({
                         "id": r.get::<_, i64>(0)?,
@@ -417,8 +416,7 @@ async fn get_history_detail(
                         "resp_headers_json": r.get::<_, Option<String>>(9)?,
                         "is_truncated": r.get::<_, i64>(12)? != 0,
                         "capture_state": CaptureState::from_db(&state_str),
-                        "error_text": r.get::<_, Option<String>>(15)?,
-                        "tags_json": r.get::<_, String>(13)?,
+                        "error_text": r.get::<_, Option<String>>(14)?,
                     }),
                     r.get::<_, Option<String>>(10)?,
                     r.get::<_, Option<String>>(11)?,
@@ -533,6 +531,17 @@ pub(crate) fn validate_request_scope(
                 )
                     .into_response());
             }
+            if let Some(hh) = crate::proxy::handler::raw_host_header_only(&parsed.headers) {
+                if !is_in_scope(rules, &hh, eff_path) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "Host header is outside configured Scope (pass allow_out_of_scope: true to override)"
+                        })),
+                    )
+                        .into_response());
+                }
+            }
         } else {
             let eff_path = if parsed.target.starts_with('/') {
                 parsed.target.clone()
@@ -547,6 +556,17 @@ pub(crate) fn validate_request_scope(
                     })),
                 )
                     .into_response());
+            }
+            if let Some(hh) = crate::proxy::handler::raw_host_header_only(&parsed.headers) {
+                if !is_in_scope(rules, &hh, &eff_path) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "Host header is outside configured Scope (pass allow_out_of_scope: true to override)"
+                        })),
+                    )
+                        .into_response());
+                }
             }
         }
     }
@@ -683,7 +703,7 @@ async fn post_fuzzer_run(
     let pauses = st.fuzz_pauses.clone();
     let _task_guard = st.fuzz_tracker.enter();
 
-    let scope_rules = st.proxy_handler.scope_rules.read().await.clone();
+    let scope_rules = Arc::new(st.proxy_handler.scope_rules.read().await.clone());
     let allow_out_of_scope = body.allow_out_of_scope;
 
     tokio::spawn(async move {
@@ -843,14 +863,17 @@ async fn delete_fuzzer_run(
     if let Err(code) = st.auth.authorize(&Method::DELETE, &headers).await {
         return code.into_response();
     }
-    if let Some(tx) = st.fuzz_cancels.lock().await.get(&id) {
+    // Clone the sender out of the map first: holding the map guard across
+    // the wait loop below would self-deadlock on re-locking it.
+    let cancel_tx = st.fuzz_cancels.lock().await.get(&id).cloned();
+    if let Some(tx) = cancel_tx {
         let _ = tx.send(true);
         // Wait (bounded) for the task to finish so it cannot flush batches
         // or update status against rows we are about to delete. If it is
         // still alive after the bound, refuse rather than delete under it
         // (a zombie task could flush attempts for a recycled run id).
         let mut waited = 0;
-        while st.fuzz_cancels.lock().await.contains_key(&id) && waited < 1000 {
+        while st.fuzz_cancels.lock().await.contains_key(&id) && waited < 200 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             waited += 1;
         }
@@ -914,6 +937,9 @@ async fn put_scope(
             }
         }
     }
+    // Hold the write lock across persist+assign so concurrent PUTs cannot
+    // land in memory in the opposite order to the DB.
+    let mut guard = st.proxy_handler.scope_rules.write().await;
     if let Err(e) = st.storage.ingest().replace_scope_rules(rules.clone()).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -921,7 +947,7 @@ async fn put_scope(
         )
             .into_response();
     }
-    *st.proxy_handler.scope_rules.write().await = rules;
+    *guard = rules;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -954,6 +980,7 @@ async fn put_match_replace(
             }
         }
     }
+    let mut guard = st.proxy_handler.match_replace_rules.write().await;
     if let Err(e) = st
         .storage
         .ingest()
@@ -966,7 +993,7 @@ async fn put_match_replace(
         )
             .into_response();
     }
-    *st.proxy_handler.match_replace_rules.write().await = rules;
+    *guard = rules;
     StatusCode::NO_CONTENT.into_response()
 }
 

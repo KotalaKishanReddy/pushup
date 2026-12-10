@@ -70,8 +70,14 @@ impl PushupCa {
             let cert_pem = cert.pem();
             let key_pem = key_pair.serialize_pem();
 
-            fs::write(&cert_path, &cert_pem)?;
-            write_private_key(&key_path, key_pem.as_bytes())?;
+            // Write both halves via temp files, then rename into place so a
+            // crash cannot leave cert/key from different generations mixed.
+            let cert_tmp = PathBuf::from(format!("{}.tmp", cert_path.display()));
+            let key_tmp = PathBuf::from(format!("{}.tmp", key_path.display()));
+            fs::write(&cert_tmp, &cert_pem)?;
+            write_private_key(&key_tmp, key_pem.as_bytes())?;
+            fs::rename(&key_tmp, &key_path)?;
+            fs::rename(&cert_tmp, &cert_path)?;
             (cert_pem, key_pem)
         };
 

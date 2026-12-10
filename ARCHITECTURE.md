@@ -30,6 +30,6 @@ Pushup is a single-binary, offline-first Rust HTTP/HTTPS security testing engine
    - `InFlightGuard` records `CaptureState::Failed` with `error_text` when upstream connections fail or abort before response completion.
    - `StorageEngine::open_with_mode` supports `Balanced`, `Durable` (`PRAGMA synchronous = FULL`), and `BestEffort` modes, and marks interrupted `running`/`paused` fuzzer runs as `failed` on startup.
 4. **Atomic Parquet Export & Integrity (`src/export/mod.rs`):**
-   - Exports stream in bounded batches via `tempfile::NamedTempFile` + atomic `persist`, redact configured headers to `[REDACTED]`, and emit `<out>.manifest.json` with `schema_version = "2"` and `parquet_blake3`.
+   - Exports stream in bounded batches via `tempfile::NamedTempFile` + atomic `persist`, redact configured headers to `[REDACTED]`, and emit `<out>.manifest.json` with `schema_version = "3"` and `parquet_blake3`.
 5. **Stdio MCP Server (`src/daemon/mcp.rs`):**
    - Exposes `history_search`, `history_get`, `cas_stats`, and gated `replay_send` (`--allow-active`) over JSON-RPC 2.0.
