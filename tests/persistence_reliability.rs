@@ -403,17 +403,34 @@ async fn mixed_payload_sizes_truncation_and_repeated_lifecycle_resource_bounds()
     assert_eq!(truncated, 3);
     final_storage.shutdown().await.unwrap();
 
-    if let Some(final_threads) = read_proc_status_u64("Threads:") {
-        assert!(
-            final_threads <= initial_threads + 4,
-            "thread leak suspected: initial={initial_threads}, final={final_threads}"
-        );
-    }
-    if let Some(final_fds) = count_open_fds() {
-        assert!(
-            final_fds <= initial_fds + 8,
-            "FD leak suspected: initial={initial_fds}, final={final_fds}"
-        );
+    // Other tests in this binary run in parallel in the same process and
+    // transiently hold threads/FDs; poll until they drain (bounded) instead
+    // of asserting at a single racy instant. A real leak persists past the
+    // settle window and still fails below.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let threads_ok = read_proc_status_u64("Threads:")
+            .map(|n| n <= initial_threads + 4)
+            .unwrap_or(true);
+        let fds_ok = count_open_fds()
+            .map(|n| n <= initial_fds + 8)
+            .unwrap_or(true);
+        if (threads_ok && fds_ok) || std::time::Instant::now() >= deadline {
+            if let Some(final_threads) = read_proc_status_u64("Threads:") {
+                assert!(
+                    final_threads <= initial_threads + 4,
+                    "thread leak suspected: initial={initial_threads}, final={final_threads}"
+                );
+            }
+            if let Some(final_fds) = count_open_fds() {
+                assert!(
+                    final_fds <= initial_fds + 8,
+                    "FD leak suspected: initial={initial_fds}, final={final_fds}"
+                );
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
