@@ -12,9 +12,13 @@ permissions:
 
 jobs:
   validate:
-    name: Format, Clippy & Tests
-    runs-on: ubuntu-latest
+    name: Format, Clippy & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v6
 
@@ -67,6 +71,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@v6
 
@@ -94,6 +100,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: true
 
   release:
     name: Build & Publish Release Archive
@@ -103,6 +111,8 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@v6
 
@@ -126,9 +136,60 @@ jobs:
           tar -C target/release -czf "${TAR_NAME}" pushup
           sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256"
 
+      - name: Generate SBOM (SPDX JSON from Cargo.lock)
+        run: |
+          python3 - "pushup-${GITHUB_REF_NAME#v}-x86_64-unknown-linux-gnu.tar.gz.sbom.spdx.json" "${GITHUB_REF_NAME#v}" <<'PY'
+          import json, subprocess, sys
+          from datetime import datetime, timezone
+          out_path, version = sys.argv[1], sys.argv[2]
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"]))
+          pkgs = []
+          for p in meta["packages"]:
+              pkg = {
+                  "name": p["name"],
+                  "SPDXID": f"SPDXRef-Package-{p['id'].replace('/', '-').replace(' ', '-')}",
+                  "versionInfo": p["version"],
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "externalRefs": [{
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": f"pkg:cargo/{p['name']}@{p['version']}",
+                  }],
+              }
+              checksum = p.get("checksum")
+              if checksum:
+                  pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": checksum}]
+              pkgs.append(pkg)
+          sbom = {
+              "SPDXVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"pushup-{version}.sbom",
+              "documentNamespace": f"https://github.com/KotalaKishanReddy/pushup/releases/tag/v{version}/pushup-{version}.sbom.spdx.json",
+              "creationInfo": {
+                  "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "creators": ["Tool: pushup-ci-sbom"],
+              },
+              "packages": pkgs,
+          }
+          with open(out_path, "w") as f:
+              json.dump(sbom, f, indent=2)
+          print(f"wrote {out_path} with {len(pkgs)} packages")
+          PY
+
+      - name: Attest release archive provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            pushup-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+            pushup-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz.sha256
+            pushup-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz.sbom.spdx.json
+
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v3
         with:
           files: |
             pushup-*-x86_64-unknown-linux-gnu.tar.gz
             pushup-*-x86_64-unknown-linux-gnu.tar.gz.sha256
+            pushup-*-x86_64-unknown-linux-gnu.tar.gz.sbom.spdx.json

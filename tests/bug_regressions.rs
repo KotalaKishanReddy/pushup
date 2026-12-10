@@ -988,3 +988,159 @@ async fn dropped_response_intercept_still_records_capture() {
         .unwrap();
     assert_eq!(state, "failed");
 }
+
+#[tokio::test]
+async fn persistence_pipeline_gauges_return_to_zero_after_drain() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use pushup::proxy::persistence::{PersistenceJob, PersistencePipeline};
+    use pushup::proxy::tee_body::{TeeBody, TeeCompletion, TeeMetrics};
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex as StdMutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(StorageEngine::open(dir.path()).unwrap());
+    let metrics = Arc::new(TeeMetrics::default());
+    let mut cfg = PersistenceConfig::for_mode(CaptureMode::Balanced);
+    cfg.worker_count = 4;
+    cfg.queue_capacity = 64;
+    let pipeline = PersistencePipeline::new(cfg, storage.clone(), metrics.clone()).unwrap();
+
+    for i in 0..50 {
+        let make_comp = |metrics: Arc<TeeMetrics>| {
+            let slot: Arc<StdMutex<Option<TeeCompletion>>> = Arc::new(StdMutex::new(None));
+            let slot_cb = slot.clone();
+            let tee = TeeBody::new_with_limit(
+                Full::new(Bytes::from(vec![b'x'; 512])).map_err(|never| match never {}),
+                Arc::new(Semaphore::new(16 * 1024 * 1024)),
+                metrics,
+                1024 * 1024,
+                move |comp| {
+                    *slot_cb.lock().unwrap() = Some(comp);
+                },
+            );
+            let (tee, slot) = (tee, slot);
+            (tee, slot)
+        };
+        let (req_tee, req_slot) = make_comp(metrics.clone());
+        let _ = req_tee.collect().await.unwrap();
+        let req_comp = req_slot.lock().unwrap().take();
+        let (resp_tee, resp_slot) = make_comp(metrics.clone());
+        let _ = resp_tee.collect().await.unwrap();
+        let resp_comp = resp_slot.lock().unwrap().take().unwrap();
+        assert!(pipeline.try_submit(PersistenceJob {
+            req_comp,
+            resp_comp,
+            ts_ms: current_time_ms(),
+            latency_ms: 1,
+            protocol: "HTTP/1.1".to_owned(),
+            host: "example.com".to_owned(),
+            method: "GET".to_owned(),
+            path: format!("/stability-{i}"),
+            status: Some(200),
+            req_headers_json: "[]".to_owned(),
+            resp_headers_json: None,
+            req_mime: None,
+            req_encoding: None,
+            resp_mime: None,
+            resp_encoding: None,
+        }));
+    }
+
+    pipeline
+        .shutdown(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    storage.ingest().flush().await.unwrap();
+
+    assert_eq!(metrics.persistence_queue_depth.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.capture_memory_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics.persistence_workers_active.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(metrics.captures_completed.load(Ordering::Relaxed), 50);
+    assert_eq!(metrics.database_commit_errors.load(Ordering::Relaxed), 0);
+    assert_eq!(request_count(&storage).await, 50);
+    storage.shutdown().await.unwrap();
+}
+
+#[test]
+fn mcp_stdio_protocol_smoke() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pushup"))
+        .args(["mcp", "--data-dir"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    for req in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"history_search","arguments":{}}}"#,
+    ] {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    stdin.flush().unwrap();
+
+    let read_json = |rx: &mpsc::Receiver<String>| -> serde_json::Value {
+        let line = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for MCP response");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad MCP json {line}: {e}"))
+    };
+    let init = read_json(&rx);
+    assert_eq!(init["id"], 1);
+    assert!(init["result"]["protocolVersion"].is_string());
+
+    let tools = read_json(&rx);
+    assert_eq!(tools["id"], 2);
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"history_search"), "tools: {names:?}");
+    assert!(
+        !names.contains(&"replay_send"),
+        "replay_send must be absent without --allow-active: {names:?}"
+    );
+
+    let ping = read_json(&rx);
+    assert_eq!(ping["id"], 3);
+    assert!(ping["result"].is_object());
+
+    let search = read_json(&rx);
+    assert_eq!(search["id"], 4);
+    assert_eq!(search["result"]["isError"], false, "search: {search}");
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}

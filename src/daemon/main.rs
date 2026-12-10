@@ -21,7 +21,7 @@ use pushup::storage::{CaptureMode, StorageEngine};
 #[derive(Parser)]
 #[command(
     name = "pushup",
-    version = "1.1.0",
+    version,
     about = "Low-memory Rust web/API security proxy & fuzzer"
 )]
 struct Cli {
@@ -227,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 u_bind.to_string()
             };
 
-            println!("pushup v1.1.0 started");
+            println!("pushup v{} started", env!("CARGO_PKG_VERSION"));
             println!("  Proxy:   http://{proxy_addr}");
             println!("  Root CA: {}", ca_crt.display());
             println!("  Web UI:  http://{display_ui_host}:{ui_port}/#bootstrap={bootstrap}");

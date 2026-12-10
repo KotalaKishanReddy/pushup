@@ -7,7 +7,7 @@
 [![Build & Publish Package](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml/badge.svg)](https://github.com/KotalaKishanReddy/pushup/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/KotalaKishanReddy/pushup?color=1E6FE8&label=release)](https://github.com/KotalaKishanReddy/pushup/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3EA4D8.svg)](https://github.com/KotalaKishanReddy/pushup/blob/master/LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.87%2B-0F5E7A.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-0F5E7A.svg)](https://www.rust-lang.org/)
 
 Offline-first, low-memory Rust web/API security proxy, replayer, and rate-controllable fuzzer with SQLite WAL + FTS5 metadata, `BLAKE3`/Zstd content-addressed storage, streaming Apache Parquet export, and a stdio MCP server.
 
@@ -48,7 +48,7 @@ cargo build --release
 ./target/release/pushup start
 ```
 
-1. Install the generated Root CA (`~/.local/share/pushup/ca.crt`) in your browser or test client.
+1. Install the generated Root CA (`<data_dir>/ca.crt`, e.g. `~/.local/share/pushup/ca.crt` on Linux) in your browser or test client.
 2. Point your browser proxy to `127.0.0.1:8080`.
 3. Open the printed `http://127.0.0.1:8081/#bootstrap=<code>` URL in your browser.
 
