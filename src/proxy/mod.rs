@@ -423,9 +423,9 @@ impl HttpHandler for PushupHttpHandler {
                             bytes_and_trailers_to_hudsucker_body(out, trailers),
                         )
                     }
-                    Err((frames, tail, stream_err)) => Request::from_parts(
+                    Err(boxed) => Request::from_parts(
                         parts,
-                        ChainedBody::from_frames_with_error(frames, tail, stream_err),
+                        ChainedBody::from_frames_with_error(boxed.0, boxed.1, boxed.2),
                     ),
                 };
             }
@@ -581,9 +581,9 @@ impl HttpHandler for PushupHttpHandler {
                         }
                     }
                 }
-                Err((frames, tail, stream_err)) => Request::from_parts(
+                Err(boxed) => Request::from_parts(
                     parts,
-                    ChainedBody::from_frames_with_error(frames, tail, stream_err),
+                    ChainedBody::from_frames_with_error(boxed.0, boxed.1, boxed.2),
                 ),
             };
         }
@@ -665,9 +665,9 @@ impl HttpHandler for PushupHttpHandler {
                             bytes_and_trailers_to_hudsucker_body(out, trailers),
                         )
                     }
-                    Err((frames, tail, stream_err)) => Response::from_parts(
+                    Err(boxed) => Response::from_parts(
                         parts,
-                        ChainedBody::from_frames_with_error(frames, tail, stream_err),
+                        ChainedBody::from_frames_with_error(boxed.0, boxed.1, boxed.2),
                     ),
                 };
             }
@@ -766,9 +766,9 @@ impl HttpHandler for PushupHttpHandler {
                         }
                     }
                 }
-                Err((frames, tail, stream_err)) => Response::from_parts(
+                Err(boxed) => Response::from_parts(
                     parts,
-                    ChainedBody::from_frames_with_error(frames, tail, stream_err),
+                    ChainedBody::from_frames_with_error(boxed.0, boxed.1, boxed.2),
                 ),
             };
         }

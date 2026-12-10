@@ -162,18 +162,19 @@ impl HttpBody for ChainedBody {
 
 /// Reads up to `max_bytes` of `Frame::Data` from `body`.
 /// Returns `Ok((data_bytes, trailers_frame))` if within cap,
-/// `Err((frames, Some(body), None))` if `> max_bytes` (live tail to forward),
-/// or `Err((frames, None, Some(error)))` on a mid-body stream error.
+/// `Err(Box::new((frames, Some(body), None)))` if `> max_bytes` (live tail
+/// to forward), or `Err(Box::new((frames, None, Some(error))))` on a
+/// mid-body stream error.
 pub async fn try_buffer_body_capped(
     mut body: hudsucker::Body,
     max_bytes: usize,
 ) -> Result<
     (Vec<u8>, Option<HeaderMap>),
-    (
+    Box<(
         Vec<Frame<Bytes>>,
         Option<hudsucker::Body>,
         Option<hudsucker::Error>,
-    ),
+    )>,
 > {
     let mut frames: Vec<Frame<Bytes>> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -185,7 +186,7 @@ pub async fn try_buffer_body_capped(
                 if let Some(data) = frame.data_ref() {
                     if buf.len() + data.len() > max_bytes {
                         frames.push(frame);
-                        return Err((frames, Some(body), None));
+                        return Err(Box::new((frames, Some(body), None)));
                     }
                     buf.extend_from_slice(data);
                     frames.push(frame);
@@ -193,7 +194,7 @@ pub async fn try_buffer_body_capped(
                     trailers = Some(t.clone());
                 }
             }
-            Err(e) => return Err((frames, None, Some(e))),
+            Err(e) => return Err(Box::new((frames, None, Some(e)))),
         }
     }
     Ok((buf, trailers))
@@ -1438,7 +1439,7 @@ mod tests {
         )));
         let res = try_buffer_body_capped(body, 1024).await;
         let (frames, tail, err) = match res {
-            Err(v) => v,
+            Err(v) => *v,
             Ok(_) => panic!("stream error must not be a complete buffered body"),
         };
         let chained = ChainedBody::from_frames_with_error(frames, tail, err);
