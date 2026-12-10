@@ -59,7 +59,7 @@ cargo build --release
 * `pushup gc [--offline] [--data-dir <path>]`
 * `pushup prune --keep-days <days> [--data-dir <path>]`
 * `pushup status [--data-dir <path>]`
-* `pushup mcp [--allow-active] [--insecure] [--data-dir <path>]`
+* `pushup mcp [--allow-active] [--insecure] [--allow-private-targets] [--allow-out-of-scope] [--data-dir <path>]`
 
 ## Reproducible Benchmark (`v1.1.0`)
 

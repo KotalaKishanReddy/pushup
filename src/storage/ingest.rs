@@ -8,8 +8,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::cas::{extract_indexable_text, is_indexable_mime, CasStore};
 use super::{
-    configure_connection, CaptureRecord, CaptureSummary, FuzzAttemptRecord, MatchReplaceRule,
-    MatchReplaceTarget, ScopeRule,
+    configure_connection_for_mode, CaptureMode, CaptureRecord, CaptureSummary, FuzzAttemptRecord,
+    MatchReplaceRule, MatchReplaceTarget, ScopeRule,
 };
 
 /// Maximum item count in the ingestion channel.
@@ -61,6 +61,7 @@ pub struct IngestMetrics {
     pub ingest_commit_errors: AtomicU64,
     pub queued_bytes: AtomicU64,
     pub fts_shed_count: AtomicU64,
+    pub closed: std::sync::atomic::AtomicBool,
 }
 
 /// Handle to submit writes to the dedicated single-writer SQLite actor.
@@ -72,6 +73,20 @@ pub struct IngestHandle {
 }
 
 impl IngestHandle {
+    /// Stops admitting new writes (called at shutdown start so the writer
+    /// and FTS worker can drain a finite, quiescing queue).
+    pub fn close_admission(&self) {
+        self.metrics
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.metrics
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Non-blocking submission for passive proxy captures. Drops on saturation to avoid stalling streams.
     pub fn try_send_capture(
         &self,
@@ -82,11 +97,17 @@ impl IngestHandle {
         resp_encoding: Option<String>,
         approx_bytes: usize,
     ) -> bool {
+        if self.is_closed() {
+            self.metrics.ingest_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let prev = self
             .metrics
             .queued_bytes
             .fetch_add(approx_bytes as u64, Ordering::Relaxed);
-        if prev + approx_bytes as u64 > INGEST_QUEUE_MAX_BYTES as u64 {
+        // Metadata records (256 B) are exempt from the byte cap so failure
+        // records are not starved by large in-flight captures.
+        if approx_bytes > 256 && prev + approx_bytes as u64 > INGEST_QUEUE_MAX_BYTES as u64 {
             self.metrics
                 .queued_bytes
                 .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
@@ -123,9 +144,21 @@ impl IngestHandle {
         resp_encoding: Option<String>,
         approx_bytes: usize,
     ) -> bool {
-        self.metrics
+        if self.is_closed() {
+            self.metrics.ingest_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let prev = self
+            .metrics
             .queued_bytes
             .fetch_add(approx_bytes as u64, Ordering::Relaxed);
+        if prev + approx_bytes as u64 > INGEST_QUEUE_MAX_BYTES as u64 {
+            self.metrics
+                .queued_bytes
+                .fetch_sub(approx_bytes as u64, Ordering::Relaxed);
+            self.metrics.ingest_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if self
             .tx
             .send(WriteCmd::Capture {
@@ -160,10 +193,21 @@ impl IngestHandle {
         resp_encoding: Option<String>,
         approx_bytes: usize,
     ) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("ingest channel closed".to_owned());
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.metrics
             .queued_bytes
             .fetch_add(approx_bytes as u64, Ordering::Relaxed);
+        // Throttle: wait (instead of inflating queued_bytes unboundedly)
+        // until the writer drains below the byte budget. Closed admission
+        // breaks the wait so shutdown cannot deadlock here.
+        while self.metrics.queued_bytes.load(Ordering::Relaxed) > INGEST_QUEUE_MAX_BYTES as u64
+            && !self.is_closed()
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         if self
             .tx
             .blocking_send(WriteCmd::Capture {
@@ -196,17 +240,16 @@ impl IngestHandle {
         if batch.is_empty() {
             return Ok(0);
         }
-        for attempt in &batch {
-            if let Some(hash) = &attempt.resp_blob_hash {
-                if self
-                    .fts_tx
-                    .try_send((hash.clone(), None, Some("text/plain".to_owned())))
-                    .is_err()
-                {
-                    self.metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        if self.is_closed() {
+            return Err("ingest channel closed".to_owned());
         }
+        // Queue FTS indexing AFTER the batch commits: IndexBlobFts looks up
+        // the blobs row, which does not exist until register_blob runs in
+        // the batch transaction.
+        let fts_hashes: Vec<String> = batch
+            .iter()
+            .filter_map(|a| a.resp_blob_hash.clone())
+            .collect();
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(WriteCmd::FuzzBatch {
@@ -215,8 +258,24 @@ impl IngestHandle {
             })
             .await
             .map_err(|_| "ingest channel closed".to_owned())?;
-        rx.await
-            .map_err(|_| "writer dropped batch ack".to_owned())?
+        let result = rx
+            .await
+            .map_err(|_| "writer dropped batch ack".to_owned())?;
+        // Queue FTS even on an Err ack: some attempts may have committed
+        // (per-attempt errors do not roll back the whole batch), and
+        // IndexBlobFts harmlessly skips hashes with no blobs row.
+        {
+            for hash in fts_hashes {
+                if self
+                    .fts_tx
+                    .try_send((hash, None, Some("text/plain".to_owned())))
+                    .is_err()
+                {
+                    self.metrics.fts_shed_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        result
     }
 
     /// Persists the full `scope_rules` list via the single-writer actor.
@@ -226,10 +285,10 @@ impl IngestHandle {
             .send(WriteCmd::ReplaceScopeRules { rules, reply: tx })
             .await
             .map_err(|_| "ingest channel closed".to_owned())?;
-        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx)
-            .await
-            .map_err(|_| "scope replace timed out".to_owned())?
-            .map_err(|_| "writer dropped reply".to_owned())?
+        // No timeout: the command stays queued and will be applied by the
+        // writer; timing out here would diverge DB state from the caller's
+        // belief (and from in-memory rules updated only on Ok).
+        rx.await.map_err(|_| "writer dropped reply".to_owned())?
     }
 
     /// Persists the full `match_replace_rules` list via the single-writer actor.
@@ -242,10 +301,7 @@ impl IngestHandle {
             .send(WriteCmd::ReplaceMatchReplaceRules { rules, reply: tx })
             .await
             .map_err(|_| "ingest channel closed".to_owned())?;
-        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx)
-            .await
-            .map_err(|_| "match_replace replace timed out".to_owned())?
-            .map_err(|_| "writer dropped reply".to_owned())?
+        rx.await.map_err(|_| "writer dropped reply".to_owned())?
     }
 
     /// Flushes all pending queued writes to SQLite and propagates commit errors.
@@ -285,9 +341,10 @@ pub fn spawn_ingest_actor(
     db_path: std::path::PathBuf,
     cas: CasStore,
     ws_tx: Option<broadcast::Sender<String>>,
+    capture_mode: CaptureMode,
 ) -> rusqlite::Result<IngestRuntime> {
     let conn = Connection::open(&db_path)?;
-    configure_connection(&conn)?;
+    configure_connection_for_mode(&conn, capture_mode)?;
 
     let (tx, mut rx) = mpsc::channel::<WriteCmd>(INGEST_QUEUE_MAX_ITEMS);
     let (fts_tx, mut fts_rx) =
@@ -538,7 +595,7 @@ fn flush_batch(
                 ) {
                     Ok(_) => {
                         let req_id = tx.last_insert_rowid();
-                        if let Err(e) = tx.execute(
+                        if tx.execute(
                             "INSERT INTO requests_fts (rowid, host, path, req_headers, resp_headers)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
                             params![
@@ -548,11 +605,12 @@ fn flush_batch(
                                 record.req_headers_json,
                                 record.resp_headers_json.clone().unwrap_or_default(),
                             ],
-                        ) {
+                        )
+                        .is_err()
+                        {
+                            // FTS is a secondary index: its failure must not
+                            // fail the capture ack — the requests row commits.
                             metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
-                            let msg = e.to_string();
-                            batch_write_error.get_or_insert_with(|| msg.clone());
-                            record_err.get_or_insert(msg);
                         }
                         pending_ws_events.push(CaptureSummary {
                             id: req_id,
@@ -794,6 +852,10 @@ fn register_blob(
             .is_err()
     {
         metrics.ingest_commit_errors.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
-    inserted
+    // Row exists (newly inserted or pre-existing): caller should queue FTS
+    // indexing either way, so a previously shed FTS job gets retried on
+    // re-capture of the same blob.
+    true
 }

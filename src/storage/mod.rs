@@ -70,6 +70,16 @@ pub fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Like [`configure_connection`], plus `synchronous = FULL` in durable mode.
+/// Must be applied to the actual writer connection (the pragma is per-connection).
+pub fn configure_connection_for_mode(conn: &Connection, mode: CaptureMode) -> rusqlite::Result<()> {
+    configure_connection(conn)?;
+    if mode == CaptureMode::Durable {
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+    }
+    Ok(())
+}
+
 /// Captured passive HTTP/HTTPS/HTTP2 request+response record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureRecord {
@@ -169,6 +179,7 @@ pub struct MatchReplaceRule {
 /// Unified storage engine managing SQLite WAL, 2-reader pool, single-writer actor, and CAS.
 pub struct StorageEngine {
     db_path: PathBuf,
+    capture_mode: CaptureMode,
     cas: CasStore,
     ingest: IngestHandle,
     readers: Vec<Arc<Mutex<Connection>>>,
@@ -176,6 +187,7 @@ pub struct StorageEngine {
     fts_shutdown_tx: watch::Sender<bool>,
     fts_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     is_shutdown: AtomicBool,
+    shutdown_done: AtomicBool,
 }
 
 impl StorageEngine {
@@ -198,6 +210,23 @@ impl StorageEngine {
         ws_tx: Option<broadcast::Sender<String>>,
         capture_mode: CaptureMode,
     ) -> rusqlite::Result<Self> {
+        Self::open_inner(data_dir, ws_tx, capture_mode, true)
+    }
+
+    /// Opens `StorageEngine` without crash-recovery side effects: leftover
+    /// `running`/`paused` fuzz runs are left untouched. For read-only or
+    /// maintenance openers (status/export/gc/mcp/prune) that may run while a
+    /// daemon owns the data dir.
+    pub fn open_without_recovery(data_dir: &Path) -> rusqlite::Result<Self> {
+        Self::open_inner(data_dir, None, CaptureMode::Balanced, false)
+    }
+
+    fn open_inner(
+        data_dir: &Path,
+        ws_tx: Option<broadcast::Sender<String>>,
+        capture_mode: CaptureMode,
+        recover_interrupted_runs: bool,
+    ) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
@@ -218,8 +247,23 @@ impl StorageEngine {
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
         let version: i64 = init_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > 4 {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported database schema version {version} (max supported: 4)"),
+                )),
+            ));
+        }
         if version < 1 {
-            init_conn.execute_batch(MIGRATION_001)?;
+            // journal_mode cannot be changed inside a transaction (SQLite
+            // silently ignores it), so set WAL + busy_timeout BEFORE BEGIN.
+            init_conn.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = 67108864; PRAGMA busy_timeout = 5000;",
+            )?;
+            init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_001}\nCOMMIT;"))?;
         }
         if version < 2 {
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_002}\nCOMMIT;"))?;
@@ -227,33 +271,50 @@ impl StorageEngine {
         if version < 3 {
             init_conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_003}\nCOMMIT;"))?;
-            init_conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA foreign_key_check;")?;
+            init_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         }
         if version < 4 {
             init_conn.execute_batch(&format!("BEGIN IMMEDIATE;\n{MIGRATION_004}\nCOMMIT;"))?;
         }
-        // Recover any interrupted fuzzer runs left over from a prior crash.
-        let _ = init_conn.execute(
-            "UPDATE fuzz_runs SET status = 'failed' WHERE status IN ('running', 'paused')",
-            [],
-        );
-        configure_connection(&init_conn)?;
-        if capture_mode == CaptureMode::Durable {
-            init_conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        // FK integrity is verified on EVERY open (not only the migrating
+        // one): a violation left behind by a failed first open must keep
+        // failing instead of being silently accepted by the next start.
+        let fk_violations: i64 =
+            init_conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })?;
+        if fk_violations > 0 {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("foreign key violations detected: {fk_violations}"),
+                )),
+            ));
         }
+        // Recover any interrupted fuzzer runs left over from a prior crash.
+        if recover_interrupted_runs {
+            let _ = init_conn.execute(
+                "UPDATE fuzz_runs SET status = 'failed' WHERE status IN ('running', 'paused')",
+                [],
+            );
+        }
+        configure_connection_for_mode(&init_conn, capture_mode)?;
         drop(init_conn);
 
-        let runtime = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx)?;
+        let runtime = spawn_ingest_actor(db_path.clone(), cas.clone(), ws_tx, capture_mode)?;
 
         let mut readers = Vec::with_capacity(2);
         for _ in 0..2 {
             let r = Connection::open(&db_path)?;
-            configure_connection(&r)?;
+            configure_connection_for_mode(&r, capture_mode)?;
             readers.push(Arc::new(Mutex::new(r)));
         }
 
         Ok(Self {
             db_path,
+            capture_mode,
             cas,
             ingest: runtime.handle,
             readers,
@@ -261,6 +322,7 @@ impl StorageEngine {
             fts_shutdown_tx: runtime.fts_shutdown_tx,
             fts_task: Mutex::new(runtime.fts_task),
             is_shutdown: AtomicBool::new(false),
+            shutdown_done: AtomicBool::new(false),
         })
     }
 
@@ -268,11 +330,38 @@ impl StorageEngine {
     /// Idempotent: subsequent calls after shutdown completes return `Ok(())`.
     pub async fn shutdown(&self) -> Result<(), String> {
         if self.is_shutdown.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return if self.shutdown_done.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("storage shutdown already in progress".to_owned())
+            };
         }
-        let flush_res = self.ingest.flush().await;
-        self.ingest.shutdown().await;
+        self.ingest.close_admission();
+        let mut flush_res = self.ingest.flush().await;
+        // Drain the FTS worker FIRST (it sends IndexBlobFts commands to the
+        // still-live writer), then flush once more so those index writes
+        // commit, and only then stop the writer. The old order joined the
+        // writer first, silently losing queued FTS extractions.
         let _ = self.fts_shutdown_tx.send(true);
+        let fts_handle = self.fts_task.lock().expect("fts mutex poisoned").take();
+        if let Some(fh) = fts_handle {
+            // Bounded: a worker continuously fed by in-flight captures must
+            // not hang shutdown forever (admission is already closed above,
+            // so its queue is finite; this is a backstop).
+            if tokio::time::timeout(std::time::Duration::from_secs(5), fh)
+                .await
+                .is_err()
+                && flush_res.is_ok()
+            {
+                flush_res = Err("timed out draining FTS worker".to_owned());
+            }
+        }
+        if let Err(e) = self.ingest.flush().await {
+            if flush_res.is_ok() {
+                flush_res = Err(e);
+            }
+        }
+        self.ingest.shutdown().await;
         let handle = self
             ._writer_thread
             .lock()
@@ -284,20 +373,22 @@ impl StorageEngine {
                     .map_err(|_| "ingest writer thread panicked".to_owned())
             })
             .await
-            .map_err(|e| format!("shutdown join task failed: {e}"))?
+            .map_err(|e| format!("shutdown join task failed: {e}"))
+            .and_then(|r| r)
         } else {
             Ok(())
         };
-        let fts_handle = self.fts_task.lock().expect("fts mutex poisoned").take();
-        if let Some(fh) = fts_handle {
-            let _ = fh.await;
-        }
+        self.shutdown_done.store(true, Ordering::Release);
         flush_res?;
         join_res
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn capture_mode(&self) -> CaptureMode {
+        self.capture_mode
     }
 
     pub fn cas(&self) -> &CasStore {
@@ -322,14 +413,14 @@ impl StorageEngine {
     /// Runs an immediate garbage collection pass using a dedicated connection.
     pub fn run_gc(&self, now_ms: i64) -> rusqlite::Result<gc::GcStats> {
         let mut conn = Connection::open(&self.db_path)?;
-        configure_connection(&conn)?;
+        configure_connection_for_mode(&conn, self.capture_mode)?;
         gc::run_gc(&mut conn, &self.cas, now_ms)
     }
 
     /// Inserts or refreshes a coarse export lease in `active_leases`.
     pub fn upsert_export_lease(&self, lease_id: &str, expires_at_ms: i64) -> rusqlite::Result<()> {
         let conn = Connection::open(&self.db_path)?;
-        configure_connection(&conn)?;
+        configure_connection_for_mode(&conn, self.capture_mode)?;
         conn.execute(
             "INSERT INTO active_leases (lease_id, kind, expires_at_ms) VALUES (?1, 'export', ?2)
              ON CONFLICT(lease_id) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
@@ -341,7 +432,7 @@ impl StorageEngine {
     /// Removes an export lease from `active_leases`.
     pub fn remove_export_lease(&self, lease_id: &str) -> rusqlite::Result<()> {
         let conn = Connection::open(&self.db_path)?;
-        configure_connection(&conn)?;
+        configure_connection_for_mode(&conn, self.capture_mode)?;
         conn.execute(
             "DELETE FROM active_leases WHERE lease_id = ?1",
             params![lease_id],
@@ -365,8 +456,7 @@ impl StorageEngine {
                         enabled: r.get::<_, i64>(4)? != 0,
                     })
                 })?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
     }
@@ -397,8 +487,7 @@ impl StorageEngine {
                         enabled: r.get::<_, i64>(6)? != 0,
                     })
                 })?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
     }
@@ -407,6 +496,23 @@ impl StorageEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_mode_sets_synchronous_full_on_connections() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::configure_connection_for_mode(&conn, CaptureMode::Durable).unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2, "durable mode must use synchronous=FULL");
+
+        let conn = Connection::open_in_memory().unwrap();
+        super::configure_connection_for_mode(&conn, CaptureMode::Balanced).unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 1, "balanced mode must use synchronous=NORMAL");
+    }
 
     #[tokio::test]
     async fn storage_ingest_and_gc_respects_grace_and_leases() {

@@ -39,7 +39,8 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
             params![now_ms],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        // Fail closed: on query error, assume a lease may be active and skip.
+        .unwrap_or(true);
 
     if has_active_lease {
         stats.skipped_due_to_export_lease = true;
@@ -61,8 +62,7 @@ pub fn run_gc(conn: &mut Connection, cas: &CasStore, now_ms: i64) -> rusqlite::R
         )?;
         let rows = stmt
             .query_map(params![cutoff_ms, GC_BATCH_LIMIT as i64], |row| row.get(0))?
-            .filter_map(Result::ok)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         rows
     };
 

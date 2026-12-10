@@ -93,6 +93,10 @@ enum Commands {
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
+        allow_private_targets: bool,
+        #[arg(long)]
+        allow_out_of_scope: bool,
+        #[arg(long)]
         data_dir: Option<PathBuf>,
     },
 }
@@ -174,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 mode,
             )?);
             let (ca_crt, _ca_key, ca) = PushupCa::load_or_create(&dir)?;
-            let (auth, bootstrap) = AuthState::init(&dir, ui_port)?;
+            let (auth, bootstrap) = AuthState::init_with_bind(&dir, ui_port, u_bind)?;
 
             let instance_id = random_hex(12)?;
             let handler = PushupHttpHandler::new_with_persistence(
@@ -231,6 +235,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let (shutdown_tx, _) = tokio::sync::watch::channel(false);
             let mut proxy_rx = shutdown_tx.subscribe();
             let mut ui_rx = shutdown_tx.subscribe();
+            let shutdown_tx_main = shutdown_tx.clone();
+            let fuzz_cancels_cleanup = fuzz_cancels_for_shutdown.clone();
             let intercept_for_shutdown = handler_for_shutdown.intercept.clone();
             tokio::spawn(async move {
                 shutdown_signal().await;
@@ -251,16 +257,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let _ = ui_rx.wait_for(|v| *v).await;
                 });
 
-            let (proxy_res, ui_res) = tokio::join!(proxy_fut, ui_fut);
-            fuzz_tracker_for_shutdown
+            let mut proxy_task = tokio::spawn(proxy_fut);
+            let mut ui_task = tokio::spawn(async move { ui_fut.await });
+            // If either server ends/errors first (e.g. proxy bind failure),
+            // signal the other to shut down (bounded) instead of hanging.
+            let (proxy_res, ui_res): (Result<(), String>, Result<(), String>) = tokio::select! {
+                biased;
+                r = &mut proxy_task => {
+                    let _ = shutdown_tx_main.send(true);
+                    let ui_r = match tokio::time::timeout(Duration::from_secs(5), &mut ui_task).await {
+                        Ok(r) => r.map_err(|e| format!("ui server task failed: {e}")).and_then(|r| r.map_err(|e| e.to_string())),
+                        Err(_) => {
+                            ui_task.abort();
+                            Err("ui server did not shut down within 5s".to_owned())
+                        }
+                    };
+                    (
+                        r.map_err(|e| format!("proxy server task failed: {e}")).and_then(|r| r.map_err(|e| e.to_string())),
+                        ui_r,
+                    )
+                }
+                r = &mut ui_task => {
+                    let _ = shutdown_tx_main.send(true);
+                    let proxy_r = match tokio::time::timeout(Duration::from_secs(5), &mut proxy_task).await {
+                        Ok(r) => r.map_err(|e| format!("proxy server task failed: {e}")).and_then(|r| r.map_err(|e| e.to_string())),
+                        Err(_) => {
+                            proxy_task.abort();
+                            Err("proxy server did not shut down within 5s".to_owned())
+                        }
+                    };
+                    (
+                        proxy_r,
+                        r.map_err(|e| format!("ui server task failed: {e}")).and_then(|r| r.map_err(|e| e.to_string())),
+                    )
+                }
+            };
+            // Cancel fuzz runs even when a server ended without an OS signal.
+            for tx in fuzz_cancels_cleanup.lock().await.values() {
+                let _ = tx.send(true);
+            }
+            // Run every cleanup step even if an earlier one fails; log all.
+            let mut cleanup_err: Option<String> = None;
+            match fuzz_tracker_for_shutdown
                 .wait_idle(Duration::from_secs(5))
-                .await?;
-            handler_for_shutdown
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    if cleanup_err.is_none() {
+                        cleanup_err = Some(e);
+                    } else {
+                        eprintln!("WARNING: additional cleanup error: {e}");
+                    }
+                }
+            }
+            match handler_for_shutdown
                 .drain_cas_persists(Duration::from_secs(5))
-                .await?;
-            storage_for_shutdown.shutdown().await?;
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    if cleanup_err.is_none() {
+                        cleanup_err = Some(e);
+                    } else {
+                        eprintln!("WARNING: additional cleanup error: {e}");
+                    }
+                }
+            }
+            match storage_for_shutdown.shutdown().await {
+                Ok(()) => {}
+                Err(e) => {
+                    if cleanup_err.is_none() {
+                        cleanup_err = Some(e);
+                    } else {
+                        eprintln!("WARNING: additional cleanup error: {e}");
+                    }
+                }
+            }
             proxy_res?;
             ui_res?;
+            if let Some(e) = cleanup_err {
+                return Err(e.into());
+            }
         }
         Commands::Export {
             out,
@@ -270,7 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
-            let storage = StorageEngine::open(&dir)?;
+            let storage = StorageEngine::open_without_recovery(&dir)?;
             let cfg = ExportConfig {
                 source: match source {
                     CliSource::Proxy => ExportSource::Proxy,
@@ -294,7 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Commands::Gc { offline, data_dir } => {
             let dir = resolve_data_dir(data_dir);
-            let storage = StorageEngine::open(&dir)?;
+            let storage = StorageEngine::open_without_recovery(&dir)?;
             let stats = storage.run_gc(pushup::storage::gc::current_time_ms())?;
             if stats.skipped_due_to_export_lease && !offline {
                 return Err("GC skipped due to active export lease".into());
@@ -306,9 +384,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
-            let cutoff_ms =
-                pushup::storage::gc::current_time_ms() - (keep_days as i64) * 24 * 60 * 60 * 1000;
-            let conn = rusqlite::Connection::open(dir.join("pushup.db"))?;
+            let storage = StorageEngine::open_without_recovery(&dir)?;
+            // i128 math + clamp: huge --keep-days must not overflow/panic or wrap to a future cutoff.
+            let cutoff_ms = ((pushup::storage::gc::current_time_ms() as i128)
+                - (keep_days as i128) * 24 * 60 * 60 * 1000)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            let conn = rusqlite::Connection::open(storage.db_path())?;
+            pushup::storage::configure_connection_for_mode(&conn, storage.capture_mode())?;
             let deleted = conn.execute(
                 "DELETE FROM requests WHERE ts_ms < ?1",
                 rusqlite::params![cutoff_ms],
@@ -318,8 +400,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Status { data_dir } => {
             let dir = resolve_data_dir(data_dir);
             let db_path = dir.join("pushup.db");
-            let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-            let storage = StorageEngine::open(&dir)?;
+            let storage = StorageEngine::open_without_recovery(&dir)?;
+            let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+                + std::fs::metadata(format!("{}-wal", db_path.display()))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
             let (requests, fuzz_runs) = storage.with_reader(0, |conn| {
                 let reqs: i64 =
                     conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?;
@@ -338,14 +423,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Mcp {
             allow_active,
             insecure,
+            allow_private_targets,
+            allow_out_of_scope,
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
-            pushup::daemon::mcp::run_mcp_stdio(&dir, allow_active, insecure)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    e.to_string().into()
-                })?;
+            pushup::daemon::mcp::run_mcp_stdio(
+                &dir,
+                allow_active,
+                insecure,
+                allow_private_targets,
+                allow_out_of_scope,
+            )
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
         }
     }
     Ok(())

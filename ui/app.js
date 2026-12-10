@@ -229,9 +229,11 @@ async function loadIntercept() {
   for (const item of data.pending || []) {
     if (!interceptDrafts.has(item.id)) {
       const rawBytes = b64ToBytes(item.raw_b64);
+      const rawText = b64DecodeUtf8(item.raw_b64);
       interceptDrafts.set(item.id, {
         rawB64: item.raw_b64,
-        text: b64DecodeUtf8(item.raw_b64),
+        text: rawText,
+        textSynced: rawText,
         hex: bytesToHex(rawBytes),
         mode: 'text',
         dirty: false,
@@ -263,6 +265,22 @@ async function loadIntercept() {
     const modeBtn = document.createElement('button');
     modeBtn.textContent = draft.mode === 'hex' ? 'Switch to Text' : 'Switch to Hex';
     modeBtn.addEventListener('click', () => {
+      // Sync edits across modes before switching, so neither view goes stale.
+      // Text is a lossy UTF-8 view: only re-derive hex from it when the user
+      // actually edited the text since the last sync — otherwise keep the
+      // exact original hex bytes (a lossy round-trip would corrupt binary).
+      if (draft.mode === 'hex') {
+        const bytes = hexToBytes(draft.hex);
+        if (!bytes) {
+          alert('Invalid hex bytes in intercept editor');
+          return;
+        }
+        draft.text = new TextDecoder().decode(bytes);
+        draft.textSynced = draft.text;
+      } else if (draft.text !== draft.textSynced) {
+        draft.hex = bytesToHex(new TextEncoder().encode(draft.text));
+        draft.textSynced = draft.text;
+      }
       draft.mode = draft.mode === 'hex' ? 'text' : 'hex';
       ta.value = draft.mode === 'hex' ? draft.hex : draft.text;
       modeBtn.textContent = draft.mode === 'hex' ? 'Switch to Text' : 'Switch to Hex';

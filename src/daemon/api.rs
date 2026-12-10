@@ -159,7 +159,9 @@ async fn post_auth_session(
     let Some((session_id, csrf_token)) = st.auth.exchange_bootstrap(&body.code).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let cookie = format!("{SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+    );
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -223,20 +225,43 @@ async fn get_history(
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("fts"));
 
+    // Probe the MATCH expression alone first: a failure here is user syntax
+    // (400), while failures in the main query below are server errors (500).
+    if is_fts && !search_q.trim().is_empty() {
+        let probe = st.storage.with_reader(0, |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM requests_fts WHERE requests_fts MATCH ?1",
+                params![search_q],
+                |r| r.get::<_, i64>(0),
+            )
+        });
+        if let Err(e) = probe {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("no such table") {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("FTS5 search error: {e}") })),
+            )
+                .into_response();
+        }
+    }
+
     let res = st.storage.with_reader(0, |conn| {
         let mut items = Vec::new();
         let sql = if search_q.trim().is_empty() {
             "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, is_truncated, tags_json, capture_state, error_text
              FROM requests
              WHERE id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
-               AND (?2 = '' OR host LIKE '%' || ?2 || '%')
+               AND (?2 = '' OR host LIKE '%' || ?2 || '%' ESCAPE '\\')
                AND (?3 IS NULL OR status = ?3)
              ORDER BY id DESC LIMIT ?4"
         } else if is_fts {
             "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json, r.capture_state, r.error_text
              FROM requests r
              WHERE r.id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
-               AND (?2 = '' OR r.host LIKE '%' || ?2 || '%')
+               AND (?2 = '' OR r.host LIKE '%' || ?2 || '%' ESCAPE '\\')
                AND (?3 IS NULL OR r.status = ?3)
                AND (
                    r.id IN (SELECT rowid FROM requests_fts WHERE requests_fts MATCH ?5)
@@ -247,7 +272,7 @@ async fn get_history(
             "SELECT r.id, r.ts_ms, r.protocol, r.host, r.method, r.path, r.status, r.latency_ms, r.is_truncated, r.tags_json, r.capture_state, r.error_text
              FROM requests r
              WHERE r.id < COALESCE(NULLIF(?1, 0), 9223372036854775807)
-               AND (?2 = '' OR r.host LIKE '%' || ?2 || '%')
+               AND (?2 = '' OR r.host LIKE '%' || ?2 || '%' ESCAPE '\\')
                AND (?3 IS NULL OR r.status = ?3)
                AND (
                    r.host LIKE ?5 ESCAPE '\\'
@@ -277,13 +302,14 @@ async fn get_history(
             })
         };
 
+        let host_pat = escape_like_literal(&host_filter);
         let rows = if search_q.trim().is_empty() {
-            stmt.query_map(params![cursor, host_filter, q.status, limit], mapper)?
+            stmt.query_map(params![cursor, host_pat, q.status, limit], mapper)?
         } else if is_fts {
-            stmt.query_map(params![cursor, host_filter, q.status, limit, search_q], mapper)?
+            stmt.query_map(params![cursor, host_pat, q.status, limit, search_q], mapper)?
         } else {
             let pat = escape_like_literal(&search_q);
-            stmt.query_map(params![cursor, host_filter, q.status, limit, pat], mapper)?
+            stmt.query_map(params![cursor, host_pat, q.status, limit, pat], mapper)?
         };
         for row in rows {
             items.push(row?);
@@ -296,11 +322,6 @@ async fn get_history(
             let next_cursor = items.last().map(|i| i.id);
             Json(serde_json::json!({ "items": items, "next_cursor": next_cursor })).into_response()
         }
-        Err(e) if is_fts => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("FTS5 search error: {e}") })),
-        )
-            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -320,14 +341,20 @@ async fn delete_history_item(
     let Ok(mut conn) = rusqlite::Connection::open(st.storage.db_path()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = crate::storage::configure_connection(&conn);
+    let _ = crate::storage::configure_connection_for_mode(&conn, st.storage.capture_mode());
     let Ok(tx) = conn.transaction() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = tx.execute("DELETE FROM requests_fts WHERE rowid = ?1", params![id]);
-    let deleted = tx
-        .execute("DELETE FROM requests WHERE id = ?1", params![id])
-        .unwrap_or(0);
+    if tx
+        .execute("DELETE FROM requests_fts WHERE rowid = ?1", params![id])
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let deleted = match tx.execute("DELETE FROM requests WHERE id = ?1", params![id]) {
+        Ok(n) => n,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     if tx.commit().is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -345,12 +372,15 @@ async fn delete_history(State(st): State<AppState>, headers: HeaderMap) -> Respo
     let Ok(mut conn) = rusqlite::Connection::open(st.storage.db_path()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = crate::storage::configure_connection(&conn);
+    let _ = crate::storage::configure_connection_for_mode(&conn, st.storage.capture_mode());
     let Ok(tx) = conn.transaction() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = tx.execute("DELETE FROM requests_fts", []);
-    let _ = tx.execute("DELETE FROM requests", []);
+    if tx.execute("DELETE FROM requests_fts", []).is_err()
+        || tx.execute("DELETE FROM requests", []).is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if tx.commit().is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -397,8 +427,10 @@ async fn get_history_detail(
         )
     });
 
-    let Ok((record, req_hash, resp_hash)) = row else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (record, req_hash, resp_hash) = match row {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let req_body_b64 = req_hash
         .and_then(|h| st.storage.cas().read_bytes(&h).ok())
@@ -433,6 +465,17 @@ async fn check_active_scope(
         return Ok(());
     }
     let rules = st.proxy_handler.scope_rules.read().await;
+    validate_request_scope(&rules, target_url, raw_request)
+}
+
+/// Validates `target_url` and the raw request-target against explicit scope
+/// rules (path-and-query aware, matching proxy capture scope). Shared by the
+/// HTTP API and the MCP server.
+pub(crate) fn validate_request_scope(
+    rules: &[ScopeRule],
+    target_url: &str,
+    raw_request: &[u8],
+) -> Result<(), Response> {
     if rules.is_empty() {
         return Ok(());
     }
@@ -444,8 +487,11 @@ async fn check_active_scope(
             .into_response()
     })?;
     let host = uri.host().unwrap_or("");
-    let path = uri.path();
-    if !is_in_scope(&rules, host, path) {
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    if !is_in_scope(rules, host, path) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -474,8 +520,11 @@ async fn check_active_scope(
                     .into_response()
             })?;
             let eff_host = eff_uri.host().unwrap_or("");
-            let eff_path = eff_uri.path();
-            if !is_in_scope(&rules, eff_host, eff_path) {
+            let eff_path = eff_uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| eff_uri.path());
+            if !is_in_scope(rules, eff_host, eff_path) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -486,11 +535,11 @@ async fn check_active_scope(
             }
         } else {
             let eff_path = if parsed.target.starts_with('/') {
-                parsed.target.as_str()
+                parsed.target.clone()
             } else {
-                "/"
+                format!("/{}", parsed.target)
             };
-            if !is_in_scope(&rules, host, eff_path) {
+            if !is_in_scope(rules, host, &eff_path) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -720,9 +769,10 @@ async fn get_fuzzer_run(
                 },
             ))
         })?;
-        for row in rows.flatten() {
-            last_attempt_id = Some(row.0);
-            attempts.push(row.1);
+        for row in rows {
+            let (aid, rec) = row?;
+            last_attempt_id = Some(aid);
+            attempts.push(rec);
         }
         Ok((run, attempts, last_attempt_id))
     });
@@ -732,7 +782,8 @@ async fn get_fuzzer_run(
             serde_json::json!({ "run": run, "attempts": attempts, "next_cursor": next_cursor }),
         )
         .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(rusqlite::Error::QueryReturnedNoRows) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -746,8 +797,10 @@ async fn post_fuzzer_cancel(
     }
     if let Some(tx) = st.fuzz_cancels.lock().await.get(&id) {
         let _ = tx.send(true);
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn post_fuzzer_pause(
@@ -792,18 +845,36 @@ async fn delete_fuzzer_run(
     }
     if let Some(tx) = st.fuzz_cancels.lock().await.get(&id) {
         let _ = tx.send(true);
+        // Wait (bounded) for the task to finish so it cannot flush batches
+        // or update status against rows we are about to delete. If it is
+        // still alive after the bound, refuse rather than delete under it
+        // (a zombie task could flush attempts for a recycled run id).
+        let mut waited = 0;
+        while st.fuzz_cancels.lock().await.contains_key(&id) && waited < 1000 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        if st.fuzz_cancels.lock().await.contains_key(&id) {
+            return StatusCode::CONFLICT.into_response();
+        }
     }
     let Ok(mut conn) = rusqlite::Connection::open(st.storage.db_path()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = crate::storage::configure_connection(&conn);
+    let _ = crate::storage::configure_connection_for_mode(&conn, st.storage.capture_mode());
     let Ok(tx) = conn.transaction() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = tx.execute("DELETE FROM fuzz_attempts WHERE run_id = ?1", params![id]);
-    let deleted = tx
-        .execute("DELETE FROM fuzz_runs WHERE id = ?1", params![id])
-        .unwrap_or(0);
+    if tx
+        .execute("DELETE FROM fuzz_attempts WHERE run_id = ?1", params![id])
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let deleted = match tx.execute("DELETE FROM fuzz_runs WHERE id = ?1", params![id]) {
+        Ok(n) => n,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     if tx.commit().is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -829,6 +900,19 @@ async fn put_scope(
 ) -> Response {
     if let Err(code) = st.auth.authorize(&Method::PUT, &headers).await {
         return code.into_response();
+    }
+    for r in &rules {
+        if r.is_regex && r.enabled {
+            if let Err(e) = regex::Regex::new(&r.pattern) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("invalid regex in rule {}: {e}", r.id)
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
     if let Err(e) = st.storage.ingest().replace_scope_rules(rules.clone()).await {
         return (
@@ -1022,7 +1106,10 @@ async fn get_metrics(State(st): State<AppState>, headers: HeaderMap) -> Response
     }
     let db_size_bytes = std::fs::metadata(st.storage.db_path())
         .map(|m| m.len())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + std::fs::metadata(format!("{}-wal", st.storage.db_path().display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
     let tm = &st.proxy_handler.tee_metrics;
     let im = st.storage.ingest().metrics();
     Json(serde_json::json!({

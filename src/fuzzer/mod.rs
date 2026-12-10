@@ -15,7 +15,9 @@ use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::proxy::handler::{build_tls_client_config, parse_raw_http_request, PolicyResolver};
-use crate::storage::{configure_connection, FuzzAttemptRecord, FuzzRunStatus, StorageEngine};
+use crate::storage::{
+    configure_connection_for_mode, FuzzAttemptRecord, FuzzRunStatus, StorageEngine,
+};
 
 /// Maximum idle connections per host in the fuzzer client pool.
 pub const FUZZER_POOL_MAX_IDLE_PER_HOST: usize = 64;
@@ -244,6 +246,11 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
     } else {
         b"\n".as_slice()
     };
+    // Dual CL+TE framing is smuggling-prone: chunked templates drop CL.
+    let head_lower = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let saw_te_chunked = head_lower
+        .lines()
+        .any(|l| l.trim_start().starts_with("transfer-encoding:") && l.contains("chunked"));
 
     let mut h_rest = head;
     let mut first = true;
@@ -252,11 +259,25 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
             Some(p) => (&h_rest[..p], Some(&h_rest[p + line_sep.len()..])),
             None => (h_rest, None),
         };
+        let cl_start = line
+            .iter()
+            .position(|b| *b != b' ' && *b != b'\t')
+            .unwrap_or(line.len());
+        let tline = &line[cl_start..];
+        let is_cl = tline.len() >= 15 && tline[..15].eq_ignore_ascii_case(b"content-length:");
+        if is_cl && saw_te_chunked {
+            // Drop the CL line and its preceding separator entirely.
+            match next {
+                Some(n) => h_rest = n,
+                None => break,
+            }
+            continue;
+        }
         if !first {
             rebuilt.extend_from_slice(line_sep);
         }
         first = false;
-        if line.len() >= 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+        if is_cl {
             rebuilt.extend_from_slice(format!("Content-Length: {}", body.len()).as_bytes());
             saw_cl = true;
         } else {
@@ -267,7 +288,7 @@ pub fn substitute_markers_and_recalc_length(template: &[u8], payloads: &[Vec<u8>
             None => break,
         }
     }
-    if !saw_cl && !body.is_empty() {
+    if !saw_cl && !saw_te_chunked && !body.is_empty() {
         rebuilt.extend_from_slice(line_sep);
         rebuilt.extend_from_slice(format!("Content-Length: {}", body.len()).as_bytes());
     }
@@ -484,7 +505,7 @@ impl FuzzerEngine {
         template_req_id: Option<i64>,
     ) -> rusqlite::Result<i64> {
         let conn = Connection::open(self.storage.db_path())?;
-        configure_connection(&conn)?;
+        configure_connection_for_mode(&conn, self.storage.capture_mode())?;
         let now = crate::storage::gc::current_time_ms();
         conn.execute(
             "INSERT INTO fuzz_runs (name, target_url, template_req_id, created_at_ms, status)
@@ -503,7 +524,7 @@ impl FuzzerEngine {
             FuzzRunStatus::Cancelled => "cancelled",
         };
         let conn = Connection::open(self.storage.db_path())?;
-        configure_connection(&conn)?;
+        configure_connection_for_mode(&conn, self.storage.capture_mode())?;
         conn.execute(
             "UPDATE fuzz_runs SET status = ?1 WHERE id = ?2",
             params![status_str, run_id],
@@ -599,7 +620,9 @@ impl FuzzerEngine {
                                             if crate::proxy::handler::is_in_scope(
                                                 &scope_rules,
                                                 u.host().unwrap_or(""),
-                                                u.path(),
+                                                u.path_and_query()
+                                                    .map(|pq| pq.as_str())
+                                                    .unwrap_or_else(|| u.path()),
                                             ) =>
                                         {
                                             None
@@ -616,14 +639,14 @@ impl FuzzerEngine {
                                         .and_then(|u| u.host().map(str::to_owned))
                                         .unwrap_or_default();
                                     let eff_path = if parsed.target.starts_with('/') {
-                                        parsed.target.as_str()
+                                        parsed.target.clone()
                                     } else {
-                                        "/"
+                                        format!("/{}", parsed.target)
                                     };
                                     if crate::proxy::handler::is_in_scope(
                                         &scope_rules,
                                         &host,
-                                        eff_path,
+                                        &eff_path,
                                     ) {
                                         None
                                     } else {
@@ -839,5 +862,18 @@ mod tests {
         let substituted = substitute_markers_and_recalc_length(tpl, &sniper[0]);
         assert!(substituted.ends_with(b"user=bob&pass=secret&bin=\x00\xFF"));
         assert!(find_bytes(&substituted, b"Content-Length: 27\r\n").is_some());
+    }
+
+    #[test]
+    fn substitute_chunked_drops_content_length() {
+        let tpl = b"POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n\xC2\xA7a\xC2\xA7";
+        let out = substitute_markers_and_recalc_length(tpl, &[b"hello".to_vec()]);
+        let lowered = String::from_utf8_lossy(&out).to_ascii_lowercase();
+        assert!(
+            !lowered.contains("content-length:"),
+            "chunked templates must not carry Content-Length: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(out.ends_with(b"hello"));
     }
 }

@@ -43,6 +43,11 @@ impl PushupCa {
         let key_path = data_dir.join("ca.key");
 
         let (cert_pem, key_pem) = if cert_path.exists() && key_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
             (
                 fs::read_to_string(&cert_path)?,
                 fs::read_to_string(&key_path)?,
@@ -125,7 +130,9 @@ impl CertificateAuthority for PushupCa {
 fn write_private_key(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Tighten a pre-existing loose file BEFORE truncating/writing secrets.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         let mut f = OpenOptions::new()
             .write(true)
             .create(true)
@@ -133,7 +140,9 @@ fn write_private_key(path: &Path, data: &[u8]) -> io::Result<()> {
             .mode(0o600)
             .open(path)?;
         f.write_all(data)?;
-        f.flush()
+        f.flush()?;
+        // `mode` applies only at creation; tighten pre-existing loose files too.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
     #[cfg(not(unix))]
     {

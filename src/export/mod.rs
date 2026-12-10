@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow::array::{
     BooleanBuilder, Int32Builder, Int64Builder, LargeBinaryBuilder, LargeStringBuilder,
@@ -191,10 +193,24 @@ impl ParquetExporter {
         }
 
         writer.close()?;
-        tmp.persist(out_path)?;
 
-        let parquet_bytes = std::fs::read(out_path)?;
-        let parquet_blake3 = blake3::hash(&parquet_bytes).to_hex().to_string();
+        // Stream-hash the temp file and count ALL row groups (including the
+        // final group flushed by close), then prepare the manifest alongside
+        // it. Only then replace the destination pair, so a failure above
+        // leaves any previous export + manifest untouched.
+        let mut hasher = blake3::Hasher::new();
+        {
+            let mut f = File::open(tmp.path())?;
+            std::io::copy(&mut f, &mut hasher)?;
+        }
+        let parquet_blake3 = hasher.finalize().to_hex().to_string();
+        let total_row_groups = {
+            use parquet::file::reader::FileReader as _;
+            let reader = parquet::file::reader::SerializedFileReader::new(File::open(tmp.path())?)?;
+            reader.metadata().num_row_groups()
+        };
+        stats.row_groups_flushed = total_row_groups;
+
         let manifest_path =
             Path::new(&format!("{}.manifest.json", out_path.display())).to_path_buf();
         let manifest = serde_json::json!({
@@ -204,7 +220,20 @@ impl ParquetExporter {
             "parquet_blake3": parquet_blake3,
             "redacted_headers": redact_set,
         });
-        std::fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        let mut manifest_tmp = tempfile::NamedTempFile::new_in(parent)?;
+        manifest_tmp.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        manifest_tmp.flush()?;
+
+        tmp.as_file().sync_all()?;
+        manifest_tmp.as_file().sync_all()?;
+        tmp.persist(out_path)?;
+        manifest_tmp.persist(manifest_path)?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(stats)
     }
 
@@ -243,12 +272,22 @@ impl ParquetExporter {
             last_id = chunk.last().map(|r| r.id).unwrap_or(last_id);
 
             let mut idx = 0usize;
+            let mut last_lease_renewal = Instant::now();
             while idx < chunk.len() {
                 let mut builder = BatchAccumulator::new(schema.clone());
                 let mut acc_bytes = 0usize;
                 let mut rows_in_batch = 0usize;
 
                 while idx < chunk.len() && rows_in_batch < EXPORT_BATCH_MAX_ROWS {
+                    // A chunk of large Full bodies can run past the 60s lease
+                    // TTL; renew mid-chunk so GC cannot sweep blobs mid-export.
+                    if last_lease_renewal.elapsed() > Duration::from_secs(30) {
+                        storage.upsert_export_lease(
+                            lease_id,
+                            crate::storage::gc::current_time_ms() + EXPORT_LEASE_TTL_MS,
+                        )?;
+                        last_lease_renewal = Instant::now();
+                    }
                     let row = &chunk[idx];
                     let req_body = load_body_opt(storage, row.req_blob_hash.as_deref(), body_mode);
                     let resp_body =
@@ -292,7 +331,7 @@ impl ParquetExporter {
             let mut stmt = conn.prepare(
                 "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms,
                         req_headers_json, resp_headers_json, req_blob_hash, resp_blob_hash,
-                        is_truncated, tags_json, capture_state
+                        is_truncated, tags_json, capture_state, error_text
                  FROM requests WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
             )?;
             let rows = stmt
@@ -313,14 +352,13 @@ impl ParquetExporter {
                         req_blob_hash: r.get(10)?,
                         resp_blob_hash: r.get(11)?,
                         payload_json: None,
-                        error_text: None,
+                        error_text: r.get(15)?,
                         tags_json: Some(r.get(13)?),
                         is_truncated: r.get::<_, i64>(12)? != 0,
                         capture_state: r.get(14)?,
                     })
                 })?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         } else {
             let mut stmt = conn.prepare(
@@ -357,8 +395,7 @@ impl ParquetExporter {
                         capture_state,
                     })
                 })?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
     }
@@ -368,11 +405,20 @@ fn load_body_opt(storage: &StorageEngine, hash: Option<&str>, mode: BodyMode) ->
     let h = hash?;
     match mode {
         BodyMode::HashOnly => None,
-        BodyMode::Preview => storage
-            .cas()
-            .read_bytes_capped(h, PREVIEW_BODY_CAP_BYTES)
-            .ok(),
-        BodyMode::Full => storage.cas().read_bytes(h).ok(),
+        BodyMode::Preview => match storage.cas().read_bytes_capped(h, PREVIEW_BODY_CAP_BYTES) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("warning: exported body for blob {h} unreadable ({e}); exporting null");
+                None
+            }
+        },
+        BodyMode::Full => match storage.cas().read_bytes(h) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("warning: exported body for blob {h} unreadable ({e}); exporting null");
+                None
+            }
+        },
     }
 }
 
@@ -505,7 +551,8 @@ fn redact_headers_json(raw_json: &str, redact_headers: &[String]) -> String {
         }
         return serde_json::to_string(&map).unwrap_or_else(|_| raw_json.to_owned());
     }
-    raw_json.to_owned()
+    // Fail closed: never export unparseable headers unredacted.
+    "[]".to_owned()
 }
 
 #[cfg(test)]

@@ -196,12 +196,16 @@ impl CasStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
-        if let Ok(modified) = meta.modified() {
-            if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
-                if age < grace {
-                    return Ok(false);
-                }
-            }
+        // Fail closed on uncertainty: unknown/future mtime means age cannot be
+        // proven past the grace window, so keep the blob.
+        let Ok(modified) = meta.modified() else {
+            return Ok(false);
+        };
+        let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
+            return Ok(false);
+        };
+        if age < grace {
+            return Ok(false);
         }
         match fs::remove_file(path) {
             Ok(()) => Ok(true),
@@ -251,14 +255,18 @@ impl CasStore {
                     let Some(hash) = fpath.file_stem().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    if let Ok(meta) = file.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if let Ok(age) = now.duration_since(modified) {
-                                if age < grace {
-                                    continue;
-                                }
-                            }
-                        }
+                    // Fail closed on uncertainty (unknown/future mtime): keep the file.
+                    let Ok(meta) = file.metadata() else {
+                        continue;
+                    };
+                    let Ok(modified) = meta.modified() else {
+                        continue;
+                    };
+                    let Ok(age) = now.duration_since(modified) else {
+                        continue;
+                    };
+                    if age < grace {
+                        continue;
                     }
                     if !is_referenced(hash) {
                         match fs::remove_file(&fpath) {
@@ -418,5 +426,47 @@ mod tests {
         assert!(extracted.ends_with('é'));
 
         assert!(extract_indexable_text(b"\x89PNG\r\n", None, Some("image/png")).is_none());
+    }
+
+    #[test]
+    fn delete_blob_if_older_than_keeps_future_mtime_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).unwrap();
+        let (hash, _) = cas.store_bytes(b"future").unwrap();
+        let path = cas.blob_path(&hash).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let removed = cas
+            .delete_blob_if_older_than(&hash, std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            !removed,
+            "future-mtime blob must not be deleted on grace uncertainty"
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn sweep_unindexed_orphans_keeps_future_mtime_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).unwrap();
+        let (hash, _) = cas.store_bytes(b"future-orphan").unwrap();
+        let path = cas.blob_path(&hash).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let (removed, errors) =
+            cas.sweep_unindexed_orphans(std::time::Duration::from_secs(60), |_| false);
+        assert_eq!((removed, errors), (0, 0));
+        assert!(path.exists());
     }
 }

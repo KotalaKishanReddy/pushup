@@ -1,6 +1,5 @@
 PRAGMA journal_mode = WAL;
 PRAGMA journal_size_limit = 67108864;
-PRAGMA user_version = 1;
 
 CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY,
@@ -100,3 +99,5 @@ AFTER DELETE ON blobs
 BEGIN
     DELETE FROM blobs_fts WHERE rowid = OLD.rowid;
 END;
+
+PRAGMA user_version = 1;

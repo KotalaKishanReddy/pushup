@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +29,8 @@ pub const WS_TICKET_TTL: Duration = Duration::from_secs(30);
 pub const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Maximum concurrent active sessions before oldest-session eviction.
 pub const MAX_SESSIONS: usize = 64;
+/// Maximum outstanding WebSocket tickets before oldest-ticket eviction.
+pub const MAX_WS_TICKETS: usize = 64;
 /// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "pushup_session";
 
@@ -42,6 +45,7 @@ struct SessionEntry {
 pub struct AuthState {
     pub ui_port: u16,
     pub bearer_token: String,
+    bind_host: Option<String>,
     bootstrap_codes: Arc<Mutex<HashMap<String, Instant>>>,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>, // session_id -> SessionEntry
     ws_tickets: Arc<Mutex<HashMap<String, Instant>>>,
@@ -50,6 +54,28 @@ pub struct AuthState {
 impl AuthState {
     /// Generates and persists a `0600` Bearer token in `<data_dir>/auth.token` plus an initial bootstrap code.
     pub fn init(data_dir: &Path, ui_port: u16) -> std::io::Result<(Self, String)> {
+        Self::init_inner(data_dir, ui_port, None)
+    }
+
+    /// Like [`AuthState::init`], but also allow the configured UI bind IP as a
+    /// `Host`/`Origin` value (for `--ui-bind <lan-ip> --allow-remote`).
+    pub fn init_with_bind(
+        data_dir: &Path,
+        ui_port: u16,
+        bind: IpAddr,
+    ) -> std::io::Result<(Self, String)> {
+        let host = match bind {
+            IpAddr::V4(v4) => format!("{v4}:{ui_port}"),
+            IpAddr::V6(v6) => format!("[{v6}]:{ui_port}"),
+        };
+        Self::init_inner(data_dir, ui_port, Some(host))
+    }
+
+    fn init_inner(
+        data_dir: &Path,
+        ui_port: u16,
+        bind_host: Option<String>,
+    ) -> std::io::Result<(Self, String)> {
         fs::create_dir_all(data_dir)?;
         let bearer_token = random_hex(32)?;
         let token_path = data_dir.join("auth.token");
@@ -63,6 +89,7 @@ impl AuthState {
             Self {
                 ui_port,
                 bearer_token,
+                bind_host,
                 bootstrap_codes: Arc::new(Mutex::new(codes)),
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 ws_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -79,7 +106,10 @@ impl AuthState {
         if !self.is_allowed_host_port(host) {
             return false;
         }
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if headers.contains_key(header::ORIGIN) {
+            let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+                return false;
+            };
             let stripped = origin
                 .strip_prefix("http://")
                 .or_else(|| origin.strip_prefix("https://"))
@@ -92,6 +122,9 @@ impl AuthState {
     }
 
     fn is_allowed_host_port(&self, val: &str) -> bool {
+        if self.bind_host.as_deref() == Some(val) {
+            return true;
+        }
         let p = self.ui_port;
         val == format!("127.0.0.1:{p}")
             || val == format!("localhost:{p}")
@@ -135,10 +168,20 @@ impl AuthState {
     /// Issues a single-use 30-second WebSocket ticket.
     pub async fn issue_ws_ticket(&self) -> Option<String> {
         let ticket = random_hex(24).ok()?;
-        self.ws_tickets
-            .lock()
-            .await
-            .insert(ticket.clone(), Instant::now() + WS_TICKET_TTL);
+        let now = Instant::now();
+        let mut tickets = self.ws_tickets.lock().await;
+        tickets.retain(|_, exp| *exp >= now);
+        while tickets.len() >= MAX_WS_TICKETS {
+            let Some(oldest) = tickets
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            tickets.remove(&oldest);
+        }
+        tickets.insert(ticket.clone(), now + WS_TICKET_TTL);
         Some(ticket)
     }
 
@@ -194,7 +237,11 @@ impl AuthState {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
         {
-            if let Some(tok) = auth.strip_prefix("Bearer ") {
+            let tok = auth
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("Bearer "))
+                .map(|_| &auth[7..]);
+            if let Some(tok) = tok {
                 if ct_eq(tok.as_bytes(), self.bearer_token.as_bytes()) {
                     return Ok(());
                 }
@@ -230,7 +277,9 @@ pub fn random_hex(num_bytes: usize) -> std::io::Result<String> {
 fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Tighten a pre-existing loose file BEFORE truncating/writing secrets.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         let mut f = OpenOptions::new()
             .write(true)
             .create(true)
@@ -238,7 +287,9 @@ fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
             .mode(0o600)
             .open(path)?;
         f.write_all(data)?;
-        f.flush()
+        f.flush()?;
+        // `mode` applies only at creation; tighten pre-existing loose files too.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
     #[cfg(not(unix))]
     {
@@ -287,7 +338,17 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
         return Err("invalid base64 length");
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
+    let n_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.chunks(4).enumerate() {
+        // Padding is only legal as xx== or xxx= in the final chunk.
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 0 {
+            let is_last = idx + 1 == n_chunks;
+            let valid_shape = (pad == 2 && chunk[2] == b'=') || (pad == 1 && chunk[2] != b'=');
+            if !is_last || !valid_shape {
+                return Err("invalid base64 padding");
+            }
+        }
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
@@ -343,6 +404,44 @@ mod tests {
         let ticket = auth.issue_ws_ticket().await.unwrap();
         assert!(auth.consume_ws_ticket(&ticket).await);
         assert!(!auth.consume_ws_ticket(&ticket).await);
+    }
+
+    #[test]
+    fn auth_allows_configured_lan_bind_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth, _) =
+            AuthState::init_with_bind(dir.path(), 8081, "192.168.1.50".parse().unwrap()).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "192.168.1.50:8081".parse().unwrap());
+        assert!(auth.validate_host_and_origin(&hdrs));
+        hdrs.insert(header::HOST, "evil.com:8081".parse().unwrap());
+        assert!(!auth.validate_host_and_origin(&hdrs));
+        hdrs.insert(header::HOST, "127.0.0.1:8081".parse().unwrap());
+        assert!(auth.validate_host_and_origin(&hdrs));
+    }
+
+    #[tokio::test]
+    async fn auth_bearer_scheme_is_case_insensitive_and_nonutf8_origin_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth, _code) = AuthState::init(dir.path(), 8081).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "127.0.0.1:8081".parse().unwrap());
+        hdrs.insert(
+            header::AUTHORIZATION,
+            format!("bearer {}", auth.bearer_token).parse().unwrap(),
+        );
+        assert_eq!(auth.authorize(&Method::GET, &hdrs).await, Ok(()));
+
+        let mut bad_origin = HeaderMap::new();
+        bad_origin.insert(header::HOST, "127.0.0.1:8081".parse().unwrap());
+        bad_origin.insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(
+            !auth.validate_host_and_origin(&bad_origin),
+            "non-UTF8 Origin must not be treated as absent"
+        );
     }
 
     #[tokio::test]

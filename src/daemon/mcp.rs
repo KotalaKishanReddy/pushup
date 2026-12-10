@@ -5,6 +5,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use http_body_util::BodyExt as _;
+
+use crate::daemon::api::validate_request_scope;
 use crate::fuzzer::ReplayClient;
 use crate::storage::StorageEngine;
 
@@ -19,12 +22,18 @@ struct JsonRpcRequest {
 }
 
 /// Runs a stdio JSON-RPC 2.0 Model Context Protocol (MCP) server backed by `data_dir`.
+///
+/// `allow_private_targets` / `allow_out_of_scope` are server-side operator
+/// flags only — never per-call arguments, so a prompt-injected model cannot
+/// widen the replay policy itself.
 pub async fn run_mcp_stdio(
     data_dir: &Path,
     allow_active: bool,
     insecure: bool,
+    allow_private_targets: bool,
+    allow_out_of_scope: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let storage = StorageEngine::open(data_dir)?;
+    let storage = StorageEngine::open_without_recovery(data_dir)?;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -86,8 +95,17 @@ pub async fn run_mcp_stdio(
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result =
-                    handle_tool_call(&storage, data_dir, allow_active, insecure, name, &args).await;
+                let result = handle_tool_call(
+                    &storage,
+                    data_dir,
+                    allow_active,
+                    insecure,
+                    allow_private_targets,
+                    allow_out_of_scope,
+                    name,
+                    &args,
+                )
+                .await;
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -192,11 +210,14 @@ fn tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_tool_call(
     storage: &StorageEngine,
     data_dir: &Path,
     allow_active: bool,
     insecure: bool,
+    allow_private_targets: bool,
+    allow_out_of_scope: bool,
     name: &str,
     args: &Value,
 ) -> Value {
@@ -217,18 +238,28 @@ async fn handle_tool_call(
                 .unwrap_or(50)
                 .clamp(1, 200);
 
+            let host_escaped: Option<String> = host.as_ref().map(|h| {
+                let mut out = String::with_capacity(h.len());
+                for ch in h.chars() {
+                    if matches!(ch, '\\' | '%' | '_') {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out
+            });
             let res = storage.with_reader(0, |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, ts_ms, protocol, host, method, path, status, latency_ms, capture_state, error_text
                      FROM requests
-                     WHERE (?1 IS NULL OR host LIKE '%' || ?1 || '%')
+                     WHERE (?1 IS NULL OR host LIKE '%' || ?1 || '%' ESCAPE '\\')
                        AND (?2 IS NULL OR method = ?2)
                        AND (?3 IS NULL OR status = ?3)
                      ORDER BY id DESC
                      LIMIT ?4",
                 )?;
                 let rows = stmt
-                    .query_map(rusqlite::params![host, method, status, limit], |r| {
+                    .query_map(rusqlite::params![host_escaped, method, status, limit], |r| {
                         Ok(json!({
                             "id": r.get::<_, i64>(0)?,
                             "ts_ms": r.get::<_, i64>(1)?,
@@ -366,7 +397,20 @@ async fn handle_tool_call(
             let Ok(raw_bytes) = b64_decode(raw_b64) else {
                 return tool_err("invalid base64 in 'raw_request_b64'");
             };
-            let client = ReplayClient::new_with_policy(insecure, false);
+            if !allow_out_of_scope {
+                let rules = match storage.load_scope_rules() {
+                    Ok(r) => r,
+                    Err(e) => return tool_err(format!("failed to load scope rules: {e}")),
+                };
+                if let Err(resp) = validate_request_scope(&rules, target_url, &raw_bytes) {
+                    let bytes = resp.into_body().collect().await.unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes.to_bytes()).into_owned();
+                    return tool_err(text);
+                }
+            }
+            // Private/loopback targets only when the operator launched the
+            // MCP server with --allow-private-targets (server-side flag).
+            let client = ReplayClient::new_with_policy(insecure, allow_private_targets);
             match client.send_raw(target_url, &raw_bytes).await {
                 Ok(resp) => tool_ok(json!({
                     "status": resp.status,
@@ -379,5 +423,62 @@ async fn handle_tool_call(
             }
         }
         other => tool_err(format!("unknown tool: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ScopeRule;
+
+    #[tokio::test]
+    async fn mcp_replay_send_enforces_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageEngine::open_without_recovery(dir.path()).unwrap();
+        storage
+            .ingest()
+            .replace_scope_rules(vec![
+                ScopeRule {
+                    id: 1,
+                    pattern: "127.0.0.1".to_owned(),
+                    is_regex: false,
+                    include: true,
+                    enabled: true,
+                },
+                ScopeRule {
+                    id: 2,
+                    pattern: "/admin?debug=1".to_owned(),
+                    is_regex: false,
+                    include: false,
+                    enabled: true,
+                },
+            ])
+            .await
+            .unwrap();
+
+        let raw = b64_encode(
+            b"GET http://127.0.0.1:59999/admin?debug=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let result = handle_tool_call(
+            &storage,
+            dir.path(),
+            true,
+            false,
+            false,
+            false,
+            "replay_send",
+            &json!({
+                "target_url": "http://127.0.0.1:59999/admin?debug=1",
+                "raw_request_b64": raw,
+            }),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "result: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("Scope"),
+            "out-of-scope MCP replay must be blocked by Scope, got: {text}"
+        );
+        storage.shutdown().await.unwrap();
     }
 }

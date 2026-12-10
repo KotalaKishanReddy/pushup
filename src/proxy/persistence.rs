@@ -123,6 +123,9 @@ pub struct PersistencePipeline {
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     space_notify: Arc<Notify>,
     is_shutting_down: AtomicBool,
+    shutdown_succeeded: AtomicBool,
+    shutdown_failed: AtomicBool,
+    shutdown_in_progress: AtomicBool,
 }
 
 impl PersistencePipeline {
@@ -167,6 +170,9 @@ impl PersistencePipeline {
             workers: Mutex::new(workers),
             space_notify,
             is_shutting_down: AtomicBool::new(false),
+            shutdown_succeeded: AtomicBool::new(false),
+            shutdown_failed: AtomicBool::new(false),
+            shutdown_in_progress: AtomicBool::new(false),
         })
     }
 
@@ -213,6 +219,16 @@ impl PersistencePipeline {
             return false;
         }
 
+        // Increment depth BEFORE sending: a worker may receive (and decrement)
+        // immediately after try_send succeeds, and must not race the increment.
+        let depth = self
+            .metrics
+            .persistence_queue_depth
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.metrics
+            .persistence_queue_high_watermark
+            .fetch_max(depth, Ordering::Relaxed);
         let send_res = {
             let guard = self.tx.lock().unwrap();
             match guard.as_ref() {
@@ -226,17 +242,12 @@ impl PersistencePipeline {
                 self.metrics
                     .captures_accepted
                     .fetch_add(1, Ordering::Relaxed);
-                let depth = self
-                    .metrics
-                    .persistence_queue_depth
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                self.metrics
-                    .persistence_queue_high_watermark
-                    .fetch_max(depth, Ordering::Relaxed);
                 true
             }
             Err(mpsc::error::TrySendError::Full(rejected)) => {
+                self.metrics
+                    .persistence_queue_depth
+                    .fetch_sub(1, Ordering::Relaxed);
                 self.record_rejected_job(
                     rejected,
                     CaptureState::Dropped,
@@ -246,6 +257,9 @@ impl PersistencePipeline {
                 false
             }
             Err(mpsc::error::TrySendError::Closed(rejected)) => {
+                self.metrics
+                    .persistence_queue_depth
+                    .fetch_sub(1, Ordering::Relaxed);
                 self.record_rejected_job(
                     rejected,
                     CaptureState::Failed,
@@ -320,6 +334,18 @@ impl PersistencePipeline {
     /// Closes the admission barrier, drains all accepted persistence jobs, and joins all
     /// worker threads up to `timeout`. Idempotent.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+        if self.shutdown_succeeded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.shutdown_failed.load(Ordering::Acquire) {
+            return Err(
+                "persistence shutdown previously timed out or failed; workers may still be running"
+                    .to_owned(),
+            );
+        }
+        if self.shutdown_in_progress.swap(true, Ordering::AcqRel) {
+            return Err("persistence shutdown already in progress".to_owned());
+        }
         let start = Instant::now();
         self.is_shutting_down.store(true, Ordering::Release);
         self.space_notify.notify_waiters();
@@ -330,6 +356,8 @@ impl PersistencePipeline {
             self.workers.lock().unwrap().drain(..).collect();
 
         if handles.is_empty() {
+            self.shutdown_succeeded.store(true, Ordering::Release);
+            self.shutdown_in_progress.store(false, Ordering::Release);
             return Ok(());
         }
 
@@ -356,6 +384,14 @@ impl PersistencePipeline {
         self.metrics
             .shutdown_drain_duration_ms
             .store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if res.is_ok() {
+            self.shutdown_succeeded.store(true, Ordering::Release);
+        } else {
+            // Handles were drained into the timed-out join task; a retry can
+            // no longer join them, so it must never report success.
+            self.shutdown_failed.store(true, Ordering::Release);
+        }
+        self.shutdown_in_progress.store(false, Ordering::Release);
         res
     }
 }

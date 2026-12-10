@@ -98,6 +98,7 @@ pub fn build_tls_client_config(insecure: bool) -> ClientConfig {
 pub struct ChainedBody {
     prefix: VecDeque<Frame<Bytes>>,
     tail: Option<hudsucker::Body>,
+    error: Option<hudsucker::Error>,
 }
 
 impl ChainedBody {
@@ -108,6 +109,22 @@ impl ChainedBody {
         hudsucker::Body::from(BoxBody::new(Self {
             prefix: VecDeque::from(frames),
             tail,
+            error: None,
+        }))
+    }
+
+    /// Like [`ChainedBody::from_frames`], but surfaces `error` once the
+    /// buffered frames drain, so a mid-body stream abort reaches downstream
+    /// as an error instead of a clean truncated EOF.
+    pub fn from_frames_with_error(
+        frames: Vec<Frame<Bytes>>,
+        tail: Option<hudsucker::Body>,
+        error: Option<hudsucker::Error>,
+    ) -> hudsucker::Body {
+        hudsucker::Body::from(BoxBody::new(Self {
+            prefix: VecDeque::from(frames),
+            tail,
+            error,
         }))
     }
 }
@@ -123,6 +140,9 @@ impl HttpBody for ChainedBody {
         if let Some(frame) = self.prefix.pop_front() {
             return Poll::Ready(Some(Ok(frame)));
         }
+        if let Some(e) = self.error.take() {
+            return Poll::Ready(Some(Err(e)));
+        }
         match &mut self.tail {
             Some(tail) => Pin::new(tail).poll_frame(cx),
             None => Poll::Ready(None),
@@ -130,7 +150,9 @@ impl HttpBody for ChainedBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.prefix.is_empty() && self.tail.as_ref().is_none_or(|t| t.is_end_stream())
+        self.prefix.is_empty()
+            && self.error.is_none()
+            && self.tail.as_ref().is_none_or(|t| t.is_end_stream())
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -139,11 +161,20 @@ impl HttpBody for ChainedBody {
 }
 
 /// Reads up to `max_bytes` of `Frame::Data` from `body`.
-/// Returns `Ok((data_bytes, trailers_frame))` if within cap, or `Err(buffered_frames)` if `> max_bytes`.
+/// Returns `Ok((data_bytes, trailers_frame))` if within cap,
+/// `Err((frames, Some(body), None))` if `> max_bytes` (live tail to forward),
+/// or `Err((frames, None, Some(error)))` on a mid-body stream error.
 pub async fn try_buffer_body_capped(
     mut body: hudsucker::Body,
     max_bytes: usize,
-) -> Result<(Vec<u8>, Option<HeaderMap>), (Vec<Frame<Bytes>>, hudsucker::Body)> {
+) -> Result<
+    (Vec<u8>, Option<HeaderMap>),
+    (
+        Vec<Frame<Bytes>>,
+        Option<hudsucker::Body>,
+        Option<hudsucker::Error>,
+    ),
+> {
     let mut frames: Vec<Frame<Bytes>> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut trailers: Option<HeaderMap> = None;
@@ -154,7 +185,7 @@ pub async fn try_buffer_body_capped(
                 if let Some(data) = frame.data_ref() {
                     if buf.len() + data.len() > max_bytes {
                         frames.push(frame);
-                        return Err((frames, body));
+                        return Err((frames, Some(body), None));
                     }
                     buf.extend_from_slice(data);
                     frames.push(frame);
@@ -162,7 +193,7 @@ pub async fn try_buffer_body_capped(
                     trailers = Some(t.clone());
                 }
             }
-            Err(_) => break,
+            Err(e) => return Err((frames, None, Some(e))),
         }
     }
     Ok((buf, trailers))
@@ -180,9 +211,12 @@ pub fn is_in_scope(rules: &[ScopeRule], host: &str, path: &str) -> bool {
 
     for rule in &enabled {
         let matched = if rule.is_regex {
-            Regex::new(&rule.pattern)
-                .map(|re| re.is_match(&target))
-                .unwrap_or(false)
+            match Regex::new(&rule.pattern) {
+                Ok(re) => re.is_match(&target),
+                // Fail closed: a broken exclude must exclude (block capture),
+                // a broken include simply never matches (already fail-closed).
+                Err(_) => !rule.include,
+            }
         } else {
             target.contains(&rule.pattern)
         };
@@ -641,6 +675,8 @@ pub fn apply_body_rules(
         if let Ok(len_val) = hyper::header::HeaderValue::from_str(&out.len().to_string()) {
             headers.insert(hyper::header::CONTENT_LENGTH, len_val);
         }
+    } else {
+        headers.remove(hyper::header::CONTENT_LENGTH);
     }
     Some(out)
 }
@@ -787,6 +823,42 @@ pub fn parse_raw_http_request(
     })
 }
 
+/// Drops hop-by-hop headers (including `Connection`-nominated fields and
+/// proxy credentials) from an edited message before forwarding.
+fn strip_hop_by_hop_headers(
+    headers: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+) -> Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)> {
+    const HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+    ];
+    let mut nominated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, value) in &headers {
+        if name.as_str() == "connection" {
+            if let Ok(s) = value.to_str() {
+                for tok in s.split(',') {
+                    nominated.insert(tok.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    headers
+        .into_iter()
+        .filter(|(n, _)| {
+            let l = n.as_str();
+            !HOP.contains(&l) && !nominated.contains(l)
+        })
+        .collect()
+}
+
 /// Strictly parses an edited raw HTTP request, preserving `orig_uri` scheme/authority, sanitizing
 /// hop-by-hop headers, and recalculating `Content-Length`.
 pub fn parse_edited_request(
@@ -795,32 +867,39 @@ pub fn parse_edited_request(
     default_version: Version,
 ) -> Result<(Request<hudsucker::Body>, Vec<u8>), String> {
     let parsed = parse_raw_http_request(raw, true)?;
-    let new_uri: Uri =
-        if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
-            parsed
-                .target
-                .parse()
-                .map_err(|e| format!("invalid URI: {e}"))?
-        } else if let (Some(scheme), Some(auth)) = (orig_uri.scheme_str(), orig_uri.authority()) {
+    let is_abs = parsed
+        .target
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || parsed
+            .target
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    let new_uri: Uri = if is_abs {
+        parsed
+            .target
+            .parse()
+            .map_err(|e| format!("invalid URI: {e}"))?
+    } else if let (Some(scheme), Some(auth)) = (orig_uri.scheme_str(), orig_uri.authority()) {
+        if parsed.target.starts_with('/') {
             format!("{scheme}://{auth}{}", parsed.target)
-                .parse()
-                .map_err(|e| format!("invalid URI: {e}"))?
         } else {
-            parsed
-                .target
-                .parse()
-                .map_err(|e| format!("invalid URI: {e}"))?
-        };
+            format!("{scheme}://{auth}/{}", parsed.target)
+        }
+        .parse()
+        .map_err(|e| format!("invalid URI: {e}"))?
+    } else {
+        parsed
+            .target
+            .parse()
+            .map_err(|e| format!("invalid URI: {e}"))?
+    };
 
     let mut builder = Request::builder()
         .method(parsed.method)
         .uri(new_uri)
         .version(parsed.version.unwrap_or(default_version));
-    for (hn, hv) in parsed.headers {
-        let kl = hn.as_str();
-        if matches!(kl, "content-length" | "transfer-encoding" | "connection") {
-            continue;
-        }
+    for (hn, hv) in strip_hop_by_hop_headers(parsed.headers) {
         builder = builder.header(hn, hv);
     }
     if !parsed.body.is_empty() {
@@ -876,6 +955,7 @@ pub fn parse_edited_response(
         StatusCode::from_u16(code).map_err(|_| format!("out-of-range status code: {code}"))?;
 
     let mut builder = Response::builder().status(status).version(version);
+    let mut resp_headers = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -887,12 +967,9 @@ pub fn parse_edited_response(
             .map_err(|e| format!("invalid header name '{k}': {e}"))?;
         let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
             .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
-        if matches!(
-            hn.as_str(),
-            "content-length" | "transfer-encoding" | "connection"
-        ) {
-            continue;
-        }
+        resp_headers.push((hn, hv));
+    }
+    for (hn, hv) in strip_hop_by_hop_headers(resp_headers) {
         builder = builder.header(hn, hv);
     }
     builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
@@ -1245,6 +1322,131 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rewritten, b"\xff\xfe\x00token=new\x80\x81");
+    }
+
+    #[tokio::test]
+    async fn try_buffer_stream_error_is_not_partial_success() {
+        use http_body_util::StreamBody;
+        let frames: Vec<Result<Frame<Bytes>, hudsucker::Error>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"part1"))),
+            Err(hudsucker::Error::Unknown),
+        ];
+        let body = hudsucker::Body::from(BoxBody::new(StreamBody::new(
+            hudsucker::futures::stream::iter(frames),
+        )));
+        let res = try_buffer_body_capped(body, 1024).await;
+        assert!(
+            res.is_err(),
+            "mid-body stream error must not be returned as a complete buffered body"
+        );
+    }
+
+    #[test]
+    fn apply_body_rules_chunked_drops_stale_content_length() {
+        let rules = vec![MatchReplaceRule {
+            id: 1,
+            priority: 1,
+            target: MatchReplaceTarget::RespBody,
+            pattern: "secret".to_owned(),
+            replacement: "ok".to_owned(),
+            is_regex: false,
+            enabled: true,
+        }];
+        let mut headers = HeaderMap::new();
+        headers.insert(hyper::header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        headers.insert(hyper::header::CONTENT_LENGTH, "99".parse().unwrap());
+        let out = apply_body_rules(
+            &mut headers,
+            b"hello secret world",
+            &rules,
+            MatchReplaceTarget::RespBody,
+        )
+        .unwrap();
+        assert_eq!(out, b"hello ok world");
+        assert!(
+            headers.get(hyper::header::CONTENT_LENGTH).is_none(),
+            "stale Content-Length must be dropped for chunked bodies"
+        );
+    }
+
+    #[test]
+    fn parse_edited_relative_and_uppercase_targets() {
+        let orig: Uri = "http://example.com:8080/base".parse().unwrap();
+        let (req, _) = parse_edited_request(
+            b"GET foo/bar HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            &orig,
+            Version::HTTP_11,
+        )
+        .unwrap();
+        assert_eq!(req.uri().host(), Some("example.com"));
+        assert_eq!(req.uri().path(), "/foo/bar");
+
+        let (req, _) = parse_edited_request(
+            b"GET HTTP://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            &orig,
+            Version::HTTP_11,
+        )
+        .unwrap();
+        assert_eq!(req.uri().path(), "/x");
+    }
+
+    #[test]
+    fn parse_edited_strips_hop_by_hop_and_proxy_credentials() {
+        let orig: Uri = "http://example.com:8080/".parse().unwrap();
+        let (req, _) = parse_edited_request(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic SECRET\r\nProxy-Connection: keep-alive\r\nConnection: X-Foo\r\nX-Foo: bar\r\nKeep-Alive: timeout=5\r\n\r\n",
+            &orig,
+            Version::HTTP_11,
+        )
+        .unwrap();
+        for banned in [
+            "proxy-authorization",
+            "proxy-connection",
+            "x-foo",
+            "keep-alive",
+            "connection",
+        ] {
+            assert!(
+                req.headers().get(banned).is_none(),
+                "{banned} must be stripped from edited requests"
+            );
+        }
+        assert!(req.headers().get("host").is_some());
+
+        let (res, _) = parse_edited_response(
+            b"HTTP/1.1 200 OK\r\nProxy-Connection: keep-alive\r\nConnection: X-Bar\r\nX-Bar: baz\r\nProxy-Authenticate: Basic realm=x\r\n\r\nbody",
+            Version::HTTP_11,
+        )
+        .unwrap();
+        assert!(res.headers().get("proxy-connection").is_none());
+        assert!(res.headers().get("x-bar").is_none());
+        assert!(
+            res.headers().get("proxy-authenticate").is_none(),
+            "Proxy-Authenticate is hop-by-hop (RFC 9110) and must be stripped"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_error_propagates_through_chained_body() {
+        use http_body_util::StreamBody;
+        let frames: Vec<Result<Frame<Bytes>, hudsucker::Error>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"part1"))),
+            Err(hudsucker::Error::Unknown),
+        ];
+        let body = hudsucker::Body::from(BoxBody::new(StreamBody::new(
+            hudsucker::futures::stream::iter(frames),
+        )));
+        let res = try_buffer_body_capped(body, 1024).await;
+        let (frames, tail, err) = match res {
+            Err(v) => v,
+            Ok(_) => panic!("stream error must not be a complete buffered body"),
+        };
+        let chained = ChainedBody::from_frames_with_error(frames, tail, err);
+        let collected = chained.collect().await;
+        assert!(
+            collected.is_err(),
+            "downstream must see an abort, not a clean truncated EOF"
+        );
     }
 
     #[tokio::test]
