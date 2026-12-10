@@ -141,7 +141,17 @@ impl CasStore {
                 touch_blob(&dest);
                 Ok((hash_hex, raw.len()))
             }
-            Err(e) => Err(CasStoreError::Write(e.error)),
+            Err(e) => {
+                // Windows rename-onto-existing surfaces as a generic error
+                // kind, not AlreadyExists. Content-addressed: if dest now
+                // exists, a concurrent writer stored the identical blob.
+                if dest.exists() {
+                    touch_blob(&dest);
+                    Ok((hash_hex, raw.len()))
+                } else {
+                    Err(CasStoreError::Write(e.error))
+                }
+            }
         }
     }
 
@@ -163,7 +173,15 @@ impl CasStore {
                 let _ = fs::remove_file(tmp_path);
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if dest.exists() {
+                    touch_blob(&dest);
+                    let _ = fs::remove_file(tmp_path);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -426,6 +444,28 @@ mod tests {
         assert!(extracted.ends_with('é'));
 
         assert!(extract_indexable_text(b"\x89PNG\r\n", None, Some("image/png")).is_none());
+    }
+
+    #[test]
+    fn cas_concurrent_same_blob_stores_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).unwrap();
+        let payload = vec![b'z'; 4096];
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cas = cas.clone();
+                let payload = payload.clone();
+                std::thread::spawn(move || cas.store_bytes(&payload).unwrap())
+            })
+            .collect();
+        let mut hashes = Vec::new();
+        for h in handles {
+            let (hash, len) = h.join().unwrap();
+            assert_eq!(len, payload.len());
+            hashes.push(hash);
+        }
+        assert!(hashes.iter().all(|h| h == &hashes[0]));
+        assert_eq!(cas.read_bytes(&hashes[0]).unwrap(), payload);
     }
 
     #[test]
