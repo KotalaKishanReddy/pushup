@@ -162,7 +162,22 @@ fn lock_pid_is_alive(pid: u32) -> bool {
             Err(_) => true,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.split_whitespace().any(|tok| tok == pid.to_string())
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true // conservative: treat as alive, operator removes manually
