@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use hudsucker::certificate_authority::{CertificateAuthority, RcgenAuthority};
 use hudsucker::rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use hudsucker::rustls::crypto::aws_lc_rs;
+use hudsucker::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use hudsucker::rustls::ServerConfig;
 use hyper::http::uri::Authority;
 use moka::future::Cache;
@@ -35,6 +36,7 @@ pub struct CaMetrics {
 #[derive(Clone)]
 pub struct PushupCa {
     inner: Arc<RcgenAuthority>,
+    issuer: Arc<Issuer<'static, KeyPair>>,
     cache: Cache<Authority, Arc<ServerConfig>>,
     metrics: Arc<CaMetrics>,
 }
@@ -89,6 +91,11 @@ impl PushupCa {
             0,
             aws_lc_rs::default_provider(),
         ));
+        // Second issuer handle for IP-literal leaves (hudsucker always emits
+        // DNS SANs, which strict clients reject for IP hosts).
+        let issuer_key = KeyPair::from_pem(&key_pem).map_err(io::Error::other)?;
+        let issuer =
+            Arc::new(Issuer::from_ca_cert_pem(&cert_pem, issuer_key).map_err(io::Error::other)?);
 
         let metrics = Arc::new(CaMetrics::default());
         let metrics_evict = metrics.clone();
@@ -104,6 +111,7 @@ impl PushupCa {
             key_path,
             Self {
                 inner,
+                issuer,
                 cache,
                 metrics,
             },
@@ -112,6 +120,52 @@ impl PushupCa {
 
     pub fn metrics(&self) -> &Arc<CaMetrics> {
         &self.metrics
+    }
+
+    /// Leaf certificate for IP-literal authorities with a proper iPAddress
+    /// SAN (hudsucker's RcgenAuthority only ever emits DNS SANs).
+    fn gen_ip_cert(
+        issuer: &Issuer<'static, KeyPair>,
+        authority: &Authority,
+        ip: std::net::IpAddr,
+    ) -> CertificateDer<'static> {
+        let mut params = CertificateParams::default();
+        let mut serial_bytes = [0u8; 8];
+        getrandom::fill(&mut serial_bytes).expect("getrandom failed");
+        params.serial_number = Some(u64::from_be_bytes(serial_bytes).into());
+
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, authority.host());
+        params.distinguished_name = dn;
+        params.subject_alt_names.push(SanType::IpAddress(ip));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+
+        params
+            .signed_by(issuer.key(), issuer)
+            .expect("Failed to sign IP leaf certificate")
+            .into()
+    }
+
+    fn gen_ip_server_config(
+        issuer: &Issuer<'static, KeyPair>,
+        authority: &Authority,
+        ip: std::net::IpAddr,
+    ) -> Arc<ServerConfig> {
+        let cert = Self::gen_ip_cert(issuer, authority, ip);
+        let private_key =
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issuer.key().serialize_der()));
+
+        let mut server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("Failed to specify protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], private_key)
+                .expect("Failed to build ServerConfig");
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(server_cfg)
     }
 }
 
@@ -123,6 +177,7 @@ impl CertificateAuthority for PushupCa {
         let authority = authority.clone();
         let cache = self.cache.clone();
         let inner = self.inner.clone();
+        let issuer = self.issuer.clone();
         let metrics = self.metrics.clone();
         async move {
             if let Some(cfg) = cache.get(&authority).await {
@@ -130,7 +185,10 @@ impl CertificateAuthority for PushupCa {
                 return cfg;
             }
             metrics.ca_misses.fetch_add(1, Ordering::Relaxed);
-            let cfg = inner.gen_server_config(&authority).await;
+            let cfg = match authority.host().parse::<std::net::IpAddr>() {
+                Ok(ip) => PushupCa::gen_ip_server_config(&issuer, &authority, ip),
+                Err(_) => inner.gen_server_config(&authority).await,
+            };
             cache.insert(authority, cfg.clone()).await;
             cfg
         }
@@ -188,5 +246,22 @@ mod tests {
         let (_, _, reloaded) = PushupCa::load_or_create(dir.path()).unwrap();
         let _ = reloaded.gen_server_config(&auth).await;
         assert_eq!(reloaded.metrics().ca_misses.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ip_authority_leaf_has_ip_san() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, ca) = PushupCa::load_or_create(dir.path()).unwrap();
+        let auth: Authority = "127.0.0.1:18443".parse().unwrap();
+        let der = PushupCa::gen_ip_cert(&ca.issuer, &auth, "127.0.0.1".parse().unwrap())
+            .as_ref()
+            .to_vec();
+        let der = der.as_slice();
+        // iPAddress GeneralName encoding: tag [7] primitive (0x87), len 4, addr bytes.
+        let needle: [u8; 6] = [0x87, 0x04, 127, 0, 0, 1];
+        assert!(
+            der.windows(needle.len()).any(|w| w == needle),
+            "IP-literal leaf must carry an iPAddress SAN"
+        );
     }
 }

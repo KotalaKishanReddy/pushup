@@ -131,8 +131,8 @@ fn resolve_data_dir(custom: Option<PathBuf>) -> PathBuf {
 }
 
 /// Single-instance guard for the daemon: one live process per data dir.
-/// The lock file is removed on graceful exit (Drop); after a crash the
-/// operator deletes it manually (the error message says so).
+/// The lock file is removed on graceful exit (Drop). After a crash the
+/// recorded pid is checked for liveness and a stale lock is reclaimed.
 struct DataDirLock {
     path: PathBuf,
 }
@@ -143,30 +143,72 @@ impl Drop for DataDirLock {
     }
 }
 
+fn lock_pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Linux fast path: /proc/<pid> existence.
+        if std::path::Path::new("/proc/self").exists() {
+            return std::path::Path::new(&format!("/proc/{pid}")).exists();
+        }
+        // macOS/BSD: kill -0 probe.
+        match std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(s) => s.success(),
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true // conservative: treat as alive, operator removes manually
+    }
+}
+
 fn acquire_data_dir_lock(
     data_dir: &std::path::Path,
 ) -> Result<DataDirLock, Box<dyn std::error::Error + Send + Sync>> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("pushup.lock");
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = writeln!(f, "{}", std::process::id());
-            Ok(DataDirLock { path })
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(DataDirLock { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Stale lock from a crashed daemon: reclaim once if the
+                // recorded pid is verifiably dead.
+                let stale = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map(|pid| pid != std::process::id() && !lock_pid_is_alive(pid))
+                    .unwrap_or(false);
+                if attempt == 0 && stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                return Err(format!(
+                    "pushup data directory {} is already in use by another pushup process \
+                     (lock file {} exists; delete it only if no pushup process is running)",
+                    data_dir.display(),
+                    path.display()
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-            "pushup data directory {} is already in use by another pushup process \
-             (lock file {} exists; delete it only if no pushup process is running)",
-            data_dir.display(),
-            path.display()
-        )
-        .into()),
-        Err(e) => Err(e.into()),
     }
+    Err("pushup data directory lock acquisition failed".into())
 }
 
 #[tokio::main]

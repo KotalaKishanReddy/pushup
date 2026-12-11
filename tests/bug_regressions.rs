@@ -1309,3 +1309,57 @@ async fn mcp_private_targets_flag_gates_loopback_replay() {
         .unwrap_or("");
     assert!(text.contains("hello_marker"), "allowed replay body: {text}");
 }
+
+#[test]
+fn stale_data_lock_is_reclaimed_after_kill() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy_port = free_addr().port().to_string();
+    let ui_port = free_addr().port().to_string();
+    let ui_addr: std::net::SocketAddr = format!("127.0.0.1:{ui_port}").parse().unwrap();
+
+    let spawn_daemon = |dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_pushup"))
+            .args([
+                "start",
+                "--proxy-port",
+                &proxy_port,
+                "--ui-port",
+                &ui_port,
+                "--data-dir",
+            ])
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let wait_ui = |addr: std::net::SocketAddr| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(addr).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+
+    let mut first = spawn_daemon(dir.path());
+    assert!(wait_ui(ui_addr), "first daemon did not come up");
+    first.kill().unwrap(); // SIGKILL: lock file remains behind
+    let _ = first.wait();
+    assert!(dir.path().join("pushup.lock").exists());
+
+    let mut second = spawn_daemon(dir.path());
+    let restarted = wait_ui(ui_addr);
+    let _ = second.kill();
+    let _ = second.wait();
+    assert!(
+        restarted,
+        "restart after kill -9 must reclaim the stale lock, not refuse to start"
+    );
+}
