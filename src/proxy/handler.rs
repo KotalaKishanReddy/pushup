@@ -1026,7 +1026,13 @@ pub fn parse_edited_response(
     for (hn, hv) in strip_hop_by_hop_headers(resp_headers, true) {
         builder = builder.header(hn, hv);
     }
-    builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
+    // 1xx/204/304 must not carry a Content-Length for the edited body.
+    if !(status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED)
+    {
+        builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
+    }
     let resp = builder
         .body(bytes_to_hudsucker_body(body.clone()))
         .map_err(|e| format!("failed to build response: {e}"))?;
@@ -1500,6 +1506,27 @@ mod tests {
         assert!(
             collected.is_err(),
             "downstream must see an abort, not a clean truncated EOF"
+        );
+    }
+
+    #[test]
+    fn parse_edited_response_no_content_length_for_204() {
+        let (res, body) = parse_edited_response(
+            b"HTTP/1.1 204 No Content\r\nX-A: b\r\n\r\nx",
+            Version::HTTP_11,
+        )
+        .unwrap();
+        assert_eq!(body, b"x");
+        assert!(
+            res.headers().get(hyper::header::CONTENT_LENGTH).is_none(),
+            "204 responses must not carry Content-Length"
+        );
+        let (res200, _) =
+            parse_edited_response(b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\nhello", Version::HTTP_11)
+                .unwrap();
+        assert_eq!(
+            res200.headers().get(hyper::header::CONTENT_LENGTH).unwrap(),
+            "5"
         );
     }
 
