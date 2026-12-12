@@ -33,14 +33,67 @@ pub async fn run_mcp_stdio(
     allow_private_targets: bool,
     allow_out_of_scope: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let storage = StorageEngine::open_readonly(data_dir)?;
+    // Existing DB: genuine read-only open. Fresh dir: initialize it so a
+    // standalone MCP server still works against a brand-new data dir.
+    let storage = if data_dir.join("pushup.db").exists() {
+        StorageEngine::open_readonly(data_dir)?
+    } else {
+        StorageEngine::open_without_recovery(data_dir)?
+    };
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
 
-    while let Some(line) = lines.next_line().await? {
+    const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+    loop {
+        // Bounded line read: accumulate at most MAX_MCP_LINE_BYTES per
+        // message; oversized lines are discarded to their newline and
+        // answered with a parse error instead of growing memory.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut too_large = false;
+        let mut eof = false;
+        loop {
+            let avail = reader.fill_buf().await?;
+            if avail.is_empty() {
+                eof = true;
+                break;
+            }
+            let nl_pos = avail.iter().position(|b| *b == b'\n');
+            let take_len = nl_pos.map(|p| p + 1).unwrap_or(avail.len());
+            if !too_large {
+                if buf.len() + take_len > MAX_MCP_LINE_BYTES {
+                    too_large = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..take_len]);
+                }
+            }
+            reader.consume(take_len);
+            if nl_pos.is_some() {
+                break;
+            }
+        }
+        if eof && buf.is_empty() && !too_large {
+            break;
+        }
+        if too_large {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("message too large (max {MAX_MCP_LINE_BYTES} bytes)") }
+            });
+            write_json_line(&mut stdout, &err_resp).await?;
+            if eof {
+                break;
+            }
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            if eof {
+                break;
+            }
             continue;
         }
         let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
@@ -331,14 +384,22 @@ async fn handle_tool_call(
                     req_hash,
                     resp_hash,
                 )) => {
-                    let req_preview = req_hash
-                        .as_deref()
-                        .and_then(|h| storage.cas().read_bytes_capped(h, max_bytes).ok())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned());
-                    let resp_preview = resp_hash
-                        .as_deref()
-                        .and_then(|h| storage.cas().read_bytes_capped(h, max_bytes).ok())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned());
+                    let cas = storage.cas().clone();
+                    let req_hash_c = req_hash.clone();
+                    let resp_hash_c = resp_hash.clone();
+                    let (req_preview, resp_preview) = tokio::task::spawn_blocking(move || {
+                        let req = req_hash_c
+                            .as_deref()
+                            .and_then(|h| cas.read_bytes_capped(h, max_bytes).ok())
+                            .map(|b| String::from_utf8_lossy(&b).into_owned());
+                        let resp = resp_hash_c
+                            .as_deref()
+                            .and_then(|h| cas.read_bytes_capped(h, max_bytes).ok())
+                            .map(|b| String::from_utf8_lossy(&b).into_owned());
+                        (req, resp)
+                    })
+                    .await
+                    .unwrap_or((None, None));
                     tool_ok(json!({
                         "id": id,
                         "ts_ms": ts_ms,

@@ -64,6 +64,8 @@ enum Commands {
         body_mode: CliBodyMode,
         #[arg(long, value_delimiter = ',')]
         redact_headers: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        strict: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -131,99 +133,37 @@ fn resolve_data_dir(custom: Option<PathBuf>) -> PathBuf {
 }
 
 /// Single-instance guard for the daemon: one live process per data dir.
-/// The lock file is removed on graceful exit (Drop). After a crash the
-/// recorded pid is checked for liveness and a stale lock is reclaimed.
+/// Backed by an OS exclusive file lock held for the process lifetime, so
+/// the kernel releases it atomically on any exit (including SIGKILL) and
+/// there is no check-then-delete race. The lock file itself is left in
+/// place after exit (unlinking a locked file would break mutual exclusion).
 struct DataDirLock {
-    path: PathBuf,
-}
-
-impl Drop for DataDirLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn lock_pid_is_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // Linux fast path: /proc/<pid> existence.
-        if std::path::Path::new("/proc/self").exists() {
-            return std::path::Path::new(&format!("/proc/{pid}")).exists();
-        }
-        // macOS/BSD: kill -0 probe.
-        match std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            Ok(s) => s.success(),
-            Err(_) => true,
-        }
-    }
-    #[cfg(windows)]
-    {
-        match std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.split_whitespace().any(|tok| tok == pid.to_string())
-            }
-            Err(_) => true,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true // conservative: treat as alive, operator removes manually
-    }
+    _file: std::fs::File,
 }
 
 fn acquire_data_dir_lock(
     data_dir: &std::path::Path,
 ) -> Result<DataDirLock, Box<dyn std::error::Error + Send + Sync>> {
+    use fs2::FileExt;
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("pushup.lock");
-    for attempt in 0..2 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "{}", std::process::id());
-                return Ok(DataDirLock { path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Stale lock from a crashed daemon: reclaim once if the
-                // recorded pid is verifiably dead.
-                let stale = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .map(|pid| pid != std::process::id() && !lock_pid_is_alive(pid))
-                    .unwrap_or(false);
-                if attempt == 0 && stale {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                return Err(format!(
-                    "pushup data directory {} is already in use by another pushup process \
-                     (lock file {} exists; delete it only if no pushup process is running)",
-                    data_dir.display(),
-                    path.display()
-                )
-                .into());
-            }
-            Err(e) => return Err(e.into()),
-        }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(DataDirLock { _file: file }),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(format!(
+            "pushup data directory {} is already in use by another pushup process \
+             (lock file {} is exclusively locked)",
+            data_dir.display(),
+            path.display()
+        )
+        .into()),
+        Err(e) => Err(e.into()),
     }
-    Err("pushup data directory lock acquisition failed".into())
 }
 
 #[tokio::main]
@@ -253,6 +193,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if !p_bind.is_loopback() || !u_bind.is_loopback() {
                 eprintln!(
                     "WARNING: binding to non-loopback address (proxy={p_bind}, ui={u_bind}, --allow-remote enabled)"
+                );
+            }
+            if !u_bind.is_loopback() {
+                eprintln!(
+                    "WARNING: Web UI is served over plaintext HTTP on a non-loopback address; \
+                     anyone who can reach it can observe bootstrap/session traffic. \
+                     Use an SSH tunnel or TLS terminator for remote access."
                 );
             }
             if insecure {
@@ -442,6 +389,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             source,
             body_mode,
             redact_headers,
+            strict,
             data_dir,
         } => {
             let dir = resolve_data_dir(data_dir);
@@ -458,6 +406,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     CliBodyMode::HashOnly => BodyMode::HashOnly,
                 },
                 redact_headers,
+                strict,
             };
             let stats = ParquetExporter::export(&storage, &out, &cfg)?;
             println!(
@@ -494,16 +443,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                  WHERE template_req_id IN (SELECT id FROM requests WHERE ts_ms < ?1)",
                 rusqlite::params![cutoff_ms],
             )?;
+            tx.execute(
+                "DELETE FROM fuzz_attempts WHERE run_id IN \
+                 (SELECT id FROM fuzz_runs WHERE created_at_ms < ?1)",
+                rusqlite::params![cutoff_ms],
+            )?;
+            let runs_deleted = tx.execute(
+                "DELETE FROM fuzz_runs WHERE created_at_ms < ?1",
+                rusqlite::params![cutoff_ms],
+            )?;
             let deleted = tx.execute(
                 "DELETE FROM requests WHERE ts_ms < ?1",
                 rusqlite::params![cutoff_ms],
             )?;
             tx.commit()?;
-            println!("Pruned {deleted} request records older than {keep_days} days");
+            println!(
+                "Pruned {deleted} request records and {runs_deleted} fuzz runs older than {keep_days} days"
+            );
         }
         Commands::Status { data_dir } => {
             let dir = resolve_data_dir(data_dir);
             let db_path = dir.join("pushup.db");
+            if !db_path.exists() {
+                // Genuinely read-only: report an uninitialized dir as empty
+                // instead of creating a database.
+                println!(
+                    "db={} size_bytes=0 requests=0 fuzz_runs=0",
+                    db_path.display()
+                );
+                return Ok(());
+            }
             let storage = StorageEngine::open_readonly(&dir)?;
             let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
                 + std::fs::metadata(format!("{}-wal", db_path.display()))

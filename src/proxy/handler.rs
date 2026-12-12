@@ -22,7 +22,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use hyper_rustls::ConfigBuilderExt;
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
-use tokio::sync::{oneshot, Mutex, RwLock, Semaphore};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::storage::{MatchReplaceRule, MatchReplaceTarget, ScopeRule};
 
@@ -32,6 +32,8 @@ pub const MATCH_REPLACE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 pub const MATCH_REPLACE_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum pending items in the `Intercept` queue.
 pub const INTERCEPT_QUEUE_CAP: usize = 64;
+/// Global byte budget for bodies held by pending intercepts (64 MiB).
+pub const INTERCEPT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Timeout waiting for user `Intercept` decision before forwarding automatically.
 pub const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -211,6 +213,9 @@ fn compiled_scope_re(pattern: &str) -> std::sync::Arc<Option<Regex>> {
     let cache =
         SCOPE_RE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache.lock().unwrap();
+    if guard.len() >= 512 {
+        guard.clear();
+    }
     guard
         .entry(pattern.to_owned())
         .or_insert_with(|| std::sync::Arc::new(Regex::new(pattern).ok()))
@@ -225,6 +230,9 @@ fn compiled_bytes_re(pattern: &str) -> std::sync::Arc<Option<BytesRegex>> {
     let cache =
         BYTES_RE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache.lock().unwrap();
+    if guard.len() >= 512 {
+        guard.clear();
+    }
     guard
         .entry(pattern.to_owned())
         .or_insert_with(|| std::sync::Arc::new(BytesRegex::new(pattern).ok()))
@@ -793,12 +801,16 @@ pub fn parse_raw_http_request(
         None => return Err("missing HTTP header/body separator".to_owned()),
     };
 
-    let head = std::str::from_utf8(head_bytes).map_err(|_| "non-UTF-8 HTTP headers".to_owned())?;
-    let mut lines = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-    let start = lines
+    // Byte-based line splitting: header values may carry obs-text bytes.
+    let mut lines = head_bytes
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let start_bytes = lines
         .next()
         .filter(|l| !l.is_empty())
         .ok_or_else(|| "empty HTTP request line".to_owned())?;
+    let start =
+        std::str::from_utf8(start_bytes).map_err(|_| "non-UTF-8 HTTP request line".to_owned())?;
     if start.contains('\0') {
         return Err("NUL byte in request line".to_owned());
     }
@@ -837,13 +849,22 @@ pub fn parse_raw_http_request(
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once(':') else {
-            return Err(format!("malformed header line missing colon: {line}"));
+        let Some(colon) = line.iter().position(|b| *b == b':') else {
+            return Err(format!(
+                "malformed header line missing colon: {}",
+                String::from_utf8_lossy(line)
+            ));
         };
-        let hn = hyper::header::HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|e| format!("invalid header name '{k}': {e}"))?;
-        let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
-            .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
+        let k = line[..colon].trim_ascii();
+        let v = line[colon + 1..].trim_ascii();
+        let hn = hyper::header::HeaderName::from_bytes(k)
+            .map_err(|e| format!("invalid header name '{}': {e}", String::from_utf8_lossy(k)))?;
+        let hv = hyper::header::HeaderValue::from_bytes(v).map_err(|e| {
+            format!(
+                "invalid header value for '{}': {e}",
+                String::from_utf8_lossy(k)
+            )
+        })?;
         headers.push((hn, hv));
     }
 
@@ -966,9 +987,12 @@ pub fn parse_edited_request(
 }
 
 /// Strictly parses an edited raw HTTP response, sanitizing hop-by-hop headers and recalculating `Content-Length`.
+/// `request_method` enables HEAD semantics: the built response carries no
+/// body bytes, but Content-Length reflects the edited body's length.
 pub fn parse_edited_response(
     raw: &[u8],
-    default_version: Version,
+    _default_version: Version,
+    request_method: &Method,
 ) -> Result<(Response<hudsucker::Body>, Vec<u8>), String> {
     let split = raw
         .windows(4)
@@ -980,15 +1004,18 @@ pub fn parse_edited_response(
                 .map(|p| (p, p + 2))
         })
         .ok_or_else(|| "missing HTTP response header/body separator".to_owned())?;
-    let head = std::str::from_utf8(&raw[..split.0])
-        .map_err(|_| "non-UTF-8 response headers".to_owned())?;
+    let head_bytes = &raw[..split.0];
     let body = raw[split.1..].to_vec();
 
-    let mut lines = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-    let start = lines
+    let mut lines = head_bytes
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let start_bytes = lines
         .next()
         .filter(|l| !l.is_empty())
         .ok_or_else(|| "empty HTTP status line".to_owned())?;
+    let start =
+        std::str::from_utf8(start_bytes).map_err(|_| "non-UTF-8 HTTP status line".to_owned())?;
     let mut status_parts = start.splitn(3, ' ');
     let ver_str = status_parts
         .next()
@@ -997,7 +1024,7 @@ pub fn parse_edited_response(
         "HTTP/1.0" => Version::HTTP_10,
         "HTTP/1.1" => Version::HTTP_11,
         "HTTP/2" | "HTTP/2.0" => Version::HTTP_2,
-        _ => default_version,
+        _ => return Err(format!("unsupported HTTP version: {ver_str}")),
     };
     let code_str = status_parts
         .next()
@@ -1014,27 +1041,43 @@ pub fn parse_edited_response(
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once(':') else {
-            return Err(format!("malformed response header line: {line}"));
+        let Some(colon) = line.iter().position(|b| *b == b':') else {
+            return Err(format!(
+                "malformed response header line: {}",
+                String::from_utf8_lossy(line)
+            ));
         };
-        let hn = hyper::header::HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|e| format!("invalid header name '{k}': {e}"))?;
-        let hv = hyper::header::HeaderValue::from_bytes(v.trim().as_bytes())
-            .map_err(|e| format!("invalid header value for '{k}': {e}"))?;
+        let k = line[..colon].trim_ascii();
+        let v = line[colon + 1..].trim_ascii();
+        let hn = hyper::header::HeaderName::from_bytes(k)
+            .map_err(|e| format!("invalid header name '{}': {e}", String::from_utf8_lossy(k)))?;
+        let hv = hyper::header::HeaderValue::from_bytes(v).map_err(|e| {
+            format!(
+                "invalid header value for '{}': {e}",
+                String::from_utf8_lossy(k)
+            )
+        })?;
         resp_headers.push((hn, hv));
     }
     for (hn, hv) in strip_hop_by_hop_headers(resp_headers, true) {
         builder = builder.header(hn, hv);
     }
-    // 1xx/204/304 must not carry a Content-Length for the edited body.
-    if !(status.is_informational()
+    let status_forbids_body = status.is_informational()
         || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED)
-    {
+        || status == StatusCode::NOT_MODIFIED;
+    // 1xx/204/304 must not carry a Content-Length for the edited body.
+    if !status_forbids_body {
         builder = builder.header(hyper::header::CONTENT_LENGTH, body.len().to_string());
     }
+    // No body bytes on the wire for HEAD or no-body statuses (Content-Length
+    // above still describes the hypothetical GET body for HEAD).
+    let resp_body: Vec<u8> = if status_forbids_body || *request_method == Method::HEAD {
+        Vec::new()
+    } else {
+        body.clone()
+    };
     let resp = builder
-        .body(bytes_to_hudsucker_body(body.clone()))
+        .body(bytes_to_hudsucker_body(resp_body))
         .map_err(|e| format!("failed to build response: {e}"))?;
     Ok((resp, body))
 }
@@ -1058,6 +1101,7 @@ pub struct PendingInterceptInfo {
 struct PendingEntry {
     info: PendingInterceptInfo,
     tx: oneshot::Sender<InterceptDecision>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Thread-safe `Intercept` configuration and bounded 64-item pending queue.
@@ -1069,6 +1113,7 @@ pub struct InterceptState {
     pub timeout_secs: Arc<RwLock<u64>>,
     pub overflow_action: Arc<RwLock<String>>,
     pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
+    budget: Arc<Semaphore>,
 }
 
 impl Default for InterceptState {
@@ -1080,6 +1125,7 @@ impl Default for InterceptState {
             timeout_secs: Arc::new(RwLock::new(INTERCEPT_TIMEOUT.as_secs())),
             overflow_action: Arc::new(RwLock::new("drop".to_owned())),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            budget: Arc::new(Semaphore::new(INTERCEPT_BUDGET_BYTES)),
         }
     }
 }
@@ -1115,6 +1161,28 @@ impl InterceptState {
         &self,
         info: PendingInterceptInfo,
     ) -> Result<InterceptDecision, &'static str> {
+        self.pause_and_wait_weighted(info, 0).await
+    }
+
+    /// Like `pause_and_wait`, but also charges `body_len` bytes against the
+    /// global intercept byte budget for as long as the item is pending.
+    pub async fn pause_and_wait_weighted(
+        &self,
+        info: PendingInterceptInfo,
+        body_len: usize,
+    ) -> Result<InterceptDecision, &'static str> {
+        let permit = if body_len > 0 {
+            match self
+                .budget
+                .clone()
+                .try_acquire_many_owned(body_len.min(u32::MAX as usize) as u32)
+            {
+                Ok(p) => Some(p),
+                Err(_) => return Err("intercept queue full"),
+            }
+        } else {
+            None
+        };
         let cap = (*self.max_pending.read().await).clamp(1, 1024);
         let timeout = Duration::from_secs((*self.timeout_secs.read().await).clamp(1, 3600));
         let (tx, rx) = oneshot::channel();
@@ -1124,7 +1192,14 @@ impl InterceptState {
             if map.len() >= cap {
                 return Err("intercept queue full");
             }
-            map.insert(id.clone(), PendingEntry { info, tx });
+            map.insert(
+                id.clone(),
+                PendingEntry {
+                    info,
+                    tx,
+                    _permit: permit,
+                },
+            );
         }
         let mut guard = PendingInterceptGuard {
             pending: Arc::clone(&self.pending),
@@ -1476,6 +1551,7 @@ mod tests {
         let (res, _) = parse_edited_response(
             b"HTTP/1.1 200 OK\r\nProxy-Connection: keep-alive\r\nConnection: X-Bar\r\nX-Bar: baz\r\nProxy-Authenticate: Basic realm=x\r\n\r\nbody",
             Version::HTTP_11,
+            &Method::GET,
         )
         .unwrap();
         assert!(res.headers().get("proxy-connection").is_none());
@@ -1514,6 +1590,7 @@ mod tests {
         let (res, body) = parse_edited_response(
             b"HTTP/1.1 204 No Content\r\nX-A: b\r\n\r\nx",
             Version::HTTP_11,
+            &Method::GET,
         )
         .unwrap();
         assert_eq!(body, b"x");
@@ -1521,13 +1598,54 @@ mod tests {
             res.headers().get(hyper::header::CONTENT_LENGTH).is_none(),
             "204 responses must not carry Content-Length"
         );
-        let (res200, _) =
-            parse_edited_response(b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\nhello", Version::HTTP_11)
-                .unwrap();
+        let (res200, _) = parse_edited_response(
+            b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\nhello",
+            Version::HTTP_11,
+            &Method::GET,
+        )
+        .unwrap();
         assert_eq!(
             res200.headers().get(hyper::header::CONTENT_LENGTH).unwrap(),
             "5"
         );
+        // Opaque (obs-text) header values survive byte-based parsing.
+        let (res_bin, _) = parse_edited_response(
+            b"HTTP/1.1 200 OK\r\nX-Bin: \xff\xfe\r\n\r\nok",
+            Version::HTTP_11,
+            &Method::GET,
+        )
+        .unwrap();
+        assert_eq!(
+            res_bin.headers().get("x-bin").unwrap().as_bytes(),
+            b"\xff\xfe"
+        );
+    }
+
+    #[tokio::test]
+    async fn intercept_budget_rejects_over_budget_pending() {
+        let st = InterceptState::default();
+        *st.timeout_secs.write().await = 60;
+        let info = |id: &str| PendingInterceptInfo {
+            id: id.to_owned(),
+            kind: "request".to_owned(),
+            method: "GET".to_owned(),
+            url: "http://a".to_owned(),
+            raw_b64: String::new(),
+        };
+        let half = INTERCEPT_BUDGET_BYTES / 2;
+        let st1 = st.clone();
+        let h1 = tokio::spawn(async move { st1.pause_and_wait_weighted(info("1"), half).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let st2 = st.clone();
+        let h2 = tokio::spawn(async move { st2.pause_and_wait_weighted(info("2"), half).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(st.list_pending().await.len(), 2);
+        let over = st.pause_and_wait_weighted(info("3"), 1).await;
+        assert_eq!(over, Err("intercept queue full"));
+        assert!(st.resolve("1", InterceptDecision::Drop).await);
+        assert!(st.resolve("2", InterceptDecision::Drop).await);
+        assert_eq!(h1.await.unwrap(), Ok(InterceptDecision::Drop));
+        assert_eq!(h2.await.unwrap(), Ok(InterceptDecision::Drop));
     }
 
     #[tokio::test]

@@ -29,6 +29,10 @@ pub const FUZZER_H2_STREAM_WINDOW: u32 = 1024 * 1024;
 pub const FUZZER_H2_CONN_WINDOW: u32 = 2 * 1024 * 1024;
 /// Application-wide maximum concurrent in-flight fuzzer requests across all runs.
 pub const GLOBAL_FUZZER_CONCURRENCY: usize = 64;
+/// Maximum concurrently active fuzz runs admitted by the API.
+pub const MAX_ACTIVE_FUZZ_RUNS: usize = 8;
+/// Maximum total attempts accepted for a single fuzz run.
+pub const MAX_FUZZ_ATTEMPTS_PER_RUN: usize = 1_000_000;
 /// Maximum wordlist entries accepted per list.
 pub const MAX_WORDLIST_ENTRIES: usize = 100_000;
 /// Per-request total deadline for replay and fuzzer calls.
@@ -128,23 +132,13 @@ impl PayloadIter {
     }
 
     pub fn total_attempts(&self) -> usize {
-        if self.num_markers == 0 || self.lens.is_empty() {
-            return 0;
-        }
-        match self.mode {
-            AttackMode::Sniper => self.num_markers.saturating_mul(self.lens[0]),
-            AttackMode::Pitchfork => self.pitch_len,
-            AttackMode::ClusterBomb => {
-                if self.cluster_done {
-                    0
-                } else {
-                    self.lens
-                        .iter()
-                        .take(self.num_markers)
-                        .fold(1usize, |acc, &l| acc.saturating_mul(l))
-                }
-            }
-        }
+        total_attempts_for(
+            self.mode,
+            &self.lens,
+            self.num_markers,
+            self.pitch_len,
+            self.cluster_done,
+        )
     }
 }
 
@@ -197,6 +191,45 @@ impl Iterator for PayloadIter {
             }
         }
     }
+}
+
+/// Total attempts for a mode given wordlist lengths (0 when any required
+/// list is missing/empty, matching `PayloadIter` semantics).
+pub fn total_attempts_for(
+    mode: AttackMode,
+    lens: &[usize],
+    num_markers: usize,
+    pitch_len: usize,
+    cluster_done: bool,
+) -> usize {
+    if num_markers == 0 || lens.is_empty() {
+        return 0;
+    }
+    match mode {
+        AttackMode::Sniper => num_markers.saturating_mul(lens[0]),
+        AttackMode::Pitchfork => pitch_len,
+        AttackMode::ClusterBomb => {
+            if cluster_done {
+                0
+            } else {
+                lens.iter()
+                    .take(num_markers)
+                    .fold(1usize, |acc, &l| acc.saturating_mul(l))
+            }
+        }
+    }
+}
+
+/// Convenience total-attempts calculation from raw wordlist lengths.
+pub fn planned_attempts(mode: AttackMode, lens: &[usize], num_markers: usize) -> usize {
+    let pitch_len = if num_markers == 0 || lens.len() < num_markers {
+        0
+    } else {
+        lens.iter().take(num_markers).min().copied().unwrap_or(0)
+    };
+    let cluster_done =
+        num_markers == 0 || (0..num_markers).any(|m| lens.get(m).is_none_or(|&l| l == 0));
+    total_attempts_for(mode, lens, num_markers, pitch_len, cluster_done)
 }
 
 /// Resolves iterator indices to borrowed payload bytes without copying the

@@ -455,6 +455,8 @@ impl HttpHandler for PushupHttpHandler {
                 Ok((buf, trailers)) => {
                     let wire =
                         serialize_request_wire(&parts.method, &parts.uri, &parts.headers, &buf);
+                    let raw_b64 = b64_encode(&wire);
+                    drop(wire);
                     let id = random_hex(16).unwrap_or_else(|_| "req".to_owned());
                     let url = format!("{host}{path}");
                     let _ = self.ws_tx.send(
@@ -466,13 +468,16 @@ impl HttpHandler for PushupHttpHandler {
                     );
                     let decision = self
                         .intercept
-                        .pause_and_wait(PendingInterceptInfo {
-                            id,
-                            kind: "request".to_owned(),
-                            method: parts.method.as_str().to_owned(),
-                            url,
-                            raw_b64: b64_encode(&wire),
-                        })
+                        .pause_and_wait_weighted(
+                            PendingInterceptInfo {
+                                id,
+                                kind: "request".to_owned(),
+                                method: parts.method.as_str().to_owned(),
+                                url,
+                                raw_b64,
+                            },
+                            buf.len(),
+                        )
                         .await;
                     match decision {
                         Ok(InterceptDecision::Drop) => {
@@ -696,6 +701,8 @@ impl HttpHandler for PushupHttpHandler {
             res = match try_buffer_body_capped(body, MATCH_REPLACE_MAX_BODY_BYTES).await {
                 Ok((buf, trailers)) => {
                     let wire = serialize_response_wire(parts.status, &parts.headers, &buf);
+                    let raw_b64 = b64_encode(&wire);
+                    drop(wire);
                     let id = random_hex(16).unwrap_or_else(|_| "resp".to_owned());
                     let url = format!("{}{}", req_info.host, req_info.path);
                     let _ = self.ws_tx.send(
@@ -707,13 +714,16 @@ impl HttpHandler for PushupHttpHandler {
                     );
                     let decision = self
                         .intercept
-                        .pause_and_wait(PendingInterceptInfo {
-                            id,
-                            kind: "response".to_owned(),
-                            method: req_info.method.clone(),
-                            url,
-                            raw_b64: b64_encode(&wire),
-                        })
+                        .pause_and_wait_weighted(
+                            PendingInterceptInfo {
+                                id,
+                                kind: "response".to_owned(),
+                                method: req_info.method.clone(),
+                                url,
+                                raw_b64,
+                            },
+                            buf.len(),
+                        )
                         .await;
                     match decision {
                         Ok(InterceptDecision::Drop) => {
@@ -731,7 +741,12 @@ impl HttpHandler for PushupHttpHandler {
                         }
                         Ok(InterceptDecision::Forward {
                             modified_raw: Some(edited),
-                        }) => match parse_edited_response(&edited, parts.version) {
+                        }) => match parse_edited_response(
+                            &edited,
+                            parts.version,
+                            &hyper::Method::from_bytes(req_info.method.as_bytes())
+                                .unwrap_or(hyper::Method::GET),
+                        ) {
                             Ok((new_res, _)) => new_res,
                             Err(err) => {
                                 record_failed_intercept_capture(

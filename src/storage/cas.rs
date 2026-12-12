@@ -58,6 +58,13 @@ impl CasStore {
         Ok(Self { root, tmp_dir })
     }
 
+    /// Opens an existing CAS tree without creating any directories.
+    pub fn open_readonly(data_dir: &Path) -> io::Result<Self> {
+        let root = data_dir.join("cas");
+        let tmp_dir = root.join("tmp");
+        Ok(Self { root, tmp_dir })
+    }
+
     /// Returns the path to `cas/tmp/` for streaming spill files.
     pub fn tmp_dir(&self) -> &Path {
         &self.tmp_dir
@@ -110,8 +117,22 @@ impl CasStore {
         let hash_hex = blake3::hash(raw).to_hex().to_string();
         let dest = self.blob_path(&hash_hex).map_err(CasStoreError::Write)?;
         if dest.exists() {
-            touch_blob(&dest);
-            return Ok((hash_hex, raw.len()));
+            if durable_sync {
+                // Durable mode: don't trust mere existence — verify content,
+                // and rewrite the blob if it is corrupt/mismatched.
+                match self.verify_blob(&hash_hex) {
+                    Ok(true) => {
+                        touch_blob(&dest);
+                        return Ok((hash_hex, raw.len()));
+                    }
+                    _ => {
+                        let _ = fs::remove_file(&dest);
+                    }
+                }
+            } else {
+                touch_blob(&dest);
+                return Ok((hash_hex, raw.len()));
+            }
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(CasStoreError::Write)?;
@@ -136,7 +157,12 @@ impl CasStore {
             *scratch = Vec::with_capacity(64 * 1024);
         }
         match tmp.persist(&dest) {
-            Ok(_) => Ok((hash_hex, raw.len())),
+            Ok(_) => {
+                if durable_sync {
+                    sync_parent_dir(&dest);
+                }
+                Ok((hash_hex, raw.len()))
+            }
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
                 touch_blob(&dest);
                 Ok((hash_hex, raw.len()))
@@ -282,6 +308,23 @@ impl CasStore {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+/// fsync the parent directory so a rename's directory entry is durable
+/// (on Unix; a no-op elsewhere). Best-effort: some filesystems reject it.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if let Ok(d) = File::open(parent) {
+                let _ = d.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

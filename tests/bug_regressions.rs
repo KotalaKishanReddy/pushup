@@ -65,6 +65,7 @@ async fn export_preserves_proxy_error_text() {
             source: ExportSource::Proxy,
             body_mode: BodyMode::HashOnly,
             redact_headers: vec![],
+            strict: false,
         },
     )
     .unwrap();
@@ -101,6 +102,40 @@ async fn export_preserves_proxy_error_text() {
 }
 
 #[tokio::test]
+async fn strict_export_fails_on_unreadable_body_and_preserves_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path()).unwrap();
+    seed_capture(&engine, None);
+    engine.ingest().flush().await.unwrap();
+    {
+        let conn = rusqlite::Connection::open(engine.db_path()).unwrap();
+        conn.execute(
+            "UPDATE requests SET resp_blob_hash = ?1",
+            rusqlite::params!["00".repeat(32)],
+        )
+        .unwrap();
+    }
+    let out = dir.path().join("strict.parquet");
+    let cfg = |strict: bool| ExportConfig {
+        source: ExportSource::Proxy,
+        body_mode: BodyMode::Preview,
+        redact_headers: vec![],
+        strict,
+    };
+    let stats = ParquetExporter::export(&engine, &out, &cfg(false)).unwrap();
+    assert_eq!(stats.bodies_unreadable, 1);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(format!("{}.manifest.json", out.display())).unwrap())
+            .unwrap();
+    assert_eq!(manifest["bodies_unreadable"], 1);
+
+    std::fs::write(&out, b"sentinel").unwrap();
+    let res = ParquetExporter::export(&engine, &out, &cfg(true));
+    assert!(res.is_err(), "strict export must fail on unreadable body");
+    assert_eq!(std::fs::read(&out).unwrap(), b"sentinel");
+}
+
+#[tokio::test]
 async fn export_fails_loudly_on_corrupt_row_instead_of_dropping_it() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StorageEngine::open(dir.path()).unwrap();
@@ -123,6 +158,7 @@ async fn export_fails_loudly_on_corrupt_row_instead_of_dropping_it() {
             source: ExportSource::Proxy,
             body_mode: BodyMode::HashOnly,
             redact_headers: vec![],
+            strict: false,
         },
     );
     assert!(res.is_err(), "corrupt row must fail export, not be dropped");
@@ -770,6 +806,41 @@ async fn intercept_edited_request_is_revalidated_against_loop_target() {
     );
 }
 
+#[tokio::test]
+async fn readonly_open_creates_nothing_and_rejects_old_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    // Fresh dir: must error and create neither DB nor cas tree.
+    assert!(StorageEngine::open_readonly(dir.path()).is_err());
+    assert!(!dir.path().join("pushup.db").exists());
+    assert!(!dir.path().join("cas").exists());
+
+    // Initialized dir: readonly open works.
+    {
+        let engine = StorageEngine::open(dir.path()).unwrap();
+        engine.shutdown().await.unwrap();
+    }
+    let ro = StorageEngine::open_readonly(dir.path()).unwrap();
+    let n: i64 = ro
+        .with_reader(0, |c| {
+            c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+    ro.shutdown().await.unwrap();
+
+    // Old schema version: rejected without migrating (version unchanged).
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("pushup.db")).unwrap();
+        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+    }
+    assert!(StorageEngine::open_readonly(dir.path()).is_err());
+    let conn = rusqlite::Connection::open(dir.path().join("pushup.db")).unwrap();
+    let v: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 4, "readonly open must not migrate");
+}
+
 #[test]
 fn fresh_database_uses_wal_journal_mode() {
     let dir = tempfile::tempdir().unwrap();
@@ -1362,4 +1433,66 @@ fn stale_data_lock_is_reclaimed_after_kill() {
         restarted,
         "restart after kill -9 must reclaim the stale lock, not refuse to start"
     );
+}
+
+#[tokio::test]
+async fn fuzzer_admission_and_attempt_budget_are_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, cookie, csrf, cancels) = make_app(dir.path()).await;
+    let tpl = "GET /?a=§1§&b=§2§ HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mk_body = |lists: Vec<Vec<String>>| {
+        serde_json::json!({
+            "name": "budget", "template_req_id": null,
+            "raw_request_b64": b64_encode(tpl.as_bytes()),
+            "target_url": "http://127.0.0.1:59999", "mode": "cluster_bomb",
+            "wordlists": lists, "concurrency": 2,
+        })
+        .to_string()
+    };
+    // 1001 x 1000 = 1,001,000 planned attempts > 1,000,000 budget.
+    let big = vec![
+        (0..1001).map(|i| format!("a{i}")).collect::<Vec<_>>(),
+        (0..1000).map(|i| format!("b{i}")).collect::<Vec<_>>(),
+    ];
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/fuzzer/runs")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(mk_body(big)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Fill the active-run registry: admission must refuse new runs.
+    {
+        let mut map = cancels.lock().await;
+        for id in 9000..9000 + pushup::fuzzer::MAX_ACTIVE_FUZZ_RUNS as i64 {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            map.insert(id, tx);
+        }
+    }
+    let small = vec![vec!["only".to_owned()], vec!["one".to_owned()]];
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/fuzzer/runs")
+                .header(header::HOST, "127.0.0.1:8081")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(mk_body(small)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
 }

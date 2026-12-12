@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
 
 use crate::fuzzer::{
-    extract_marker_defaults, AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient,
-    MAX_WORDLIST_ENTRIES,
+    extract_marker_defaults, planned_attempts, AttackMode, FuzzJobSpec, FuzzerEngine, ReplayClient,
+    MAX_ACTIVE_FUZZ_RUNS, MAX_FUZZ_ATTEMPTS_PER_RUN, MAX_WORDLIST_ENTRIES,
 };
 use crate::proxy::handler::{is_in_scope, InterceptDecision, InterceptState};
 use crate::proxy::PushupHttpHandler;
@@ -430,12 +430,20 @@ async fn get_history_detail(
         Err(rusqlite::Error::QueryReturnedNoRows) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let req_body_b64 = req_hash
-        .and_then(|h| st.storage.cas().read_bytes(&h).ok())
-        .map(|b| b64_encode(&b));
-    let resp_body_b64 = resp_hash
-        .and_then(|h| st.storage.cas().read_bytes(&h).ok())
-        .map(|b| b64_encode(&b));
+    // CAS decompression + base64 of up to 10 MiB bodies must not block
+    // async workers; run on the blocking pool.
+    let cas = st.storage.cas().clone();
+    let (req_body_b64, resp_body_b64) = tokio::task::spawn_blocking(move || {
+        let req = req_hash
+            .and_then(|h| cas.read_bytes(&h).ok())
+            .map(|b| b64_encode(&b));
+        let resp = resp_hash
+            .and_then(|h| cas.read_bytes(&h).ok())
+            .map(|b| b64_encode(&b));
+        (req, resp)
+    })
+    .await
+    .unwrap_or((None, None));
 
     Json(serde_json::json!({
         "record": record,
@@ -675,6 +683,27 @@ async fn post_fuzzer_run(
                     "mode {:?} requires non-empty wordlist(s) matching {num_markers} marker(s)",
                     body.mode
                 )
+            })),
+        )
+            .into_response();
+    }
+    // Global admission: bound concurrently active runs and total work per run.
+    if st.fuzz_cancels.lock().await.len() >= MAX_ACTIVE_FUZZ_RUNS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("too many active fuzz runs (max {MAX_ACTIVE_FUZZ_RUNS})")
+            })),
+        )
+            .into_response();
+    }
+    let wordlist_lens: Vec<usize> = body.wordlists.iter().map(Vec::len).collect();
+    let planned = planned_attempts(body.mode, &wordlist_lens, num_markers);
+    if planned > MAX_FUZZ_ATTEMPTS_PER_RUN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("planned attempts {planned} exceeds maximum of {MAX_FUZZ_ATTEMPTS_PER_RUN}")
             })),
         )
             .into_response();
@@ -1195,9 +1224,22 @@ async fn get_ws(
     }
     let mut rx = st.ws_tx.subscribe();
     ws.on_upgrade(move |mut socket: WebSocket| async move {
-        while let Ok(msg) = rx.recv().await {
-            if socket.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if socket.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Slow client missed events: tell it to resync instead
+                    // of silently disconnecting.
+                    let resync = r#"{"type":"resync"}"#.to_owned();
+                    if socket.send(Message::Text(resync.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     })

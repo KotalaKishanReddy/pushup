@@ -20,6 +20,9 @@ const MIGRATION_003: &str = include_str!("migrations/003_v1_0_3.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_v1_1_0.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_drop_tags.sql");
 
+/// Highest supported schema version (PRAGMA user_version).
+pub const MAX_SCHEMA_VERSION: i64 = 5;
+
 /// Persistence durability mode for passive traffic captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -222,11 +225,74 @@ impl StorageEngine {
         Self::open_inner(data_dir, None, CaptureMode::Balanced, false, false)
     }
 
-    /// Opens a read-only inspection engine: migrations and FK check run, but
-    /// no writer actor, FTS worker, or extra reader threads are spawned.
+    /// Opens a genuinely read-only inspection engine: the DB is opened with
+    /// SQLite's READ_ONLY flag, nothing is created or migrated, and no
+    /// writer/FTS threads are spawned. Requires an existing DB at
+    /// [`MAX_SCHEMA_VERSION`] (run `pushup start` once to initialize/migrate).
     /// For `status` and MCP read paths that may run beside a live daemon.
     pub fn open_readonly(data_dir: &Path) -> rusqlite::Result<Self> {
-        Self::open_inner(data_dir, None, CaptureMode::Balanced, false, true)
+        let db_path = data_dir.join("pushup.db");
+        if !db_path.exists() {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "no database at {} (run `pushup start` once to initialize)",
+                        db_path.display()
+                    ),
+                )),
+            ));
+        }
+        let conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16384;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != MAX_SCHEMA_VERSION {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "read-only open requires schema version {MAX_SCHEMA_VERSION}, found {version}; \
+                         run `pushup start` once to migrate"
+                    ),
+                )),
+            ));
+        }
+        let fk_violations: i64 =
+            conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })?;
+        if fk_violations > 0 {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("foreign key violations detected: {fk_violations}"),
+                )),
+            ));
+        }
+        let cas = CasStore::open_readonly(data_dir).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let (fts_shutdown_tx, _) = watch::channel(false);
+        Ok(Self {
+            db_path,
+            capture_mode: CaptureMode::Balanced,
+            readonly: true,
+            cas,
+            ingest: IngestHandle::disconnected(),
+            readers: vec![Arc::new(Mutex::new(conn))],
+            _writer_thread: Mutex::new(None),
+            fts_shutdown_tx,
+            fts_task: Mutex::new(None),
+            is_shutdown: AtomicBool::new(false),
+            shutdown_done: AtomicBool::new(false),
+        })
     }
 
     fn open_inner(

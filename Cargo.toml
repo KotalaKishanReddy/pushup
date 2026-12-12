@@ -33,13 +33,13 @@ hudsucker = { version = "0.25", features = ["http2"] }
 async-trait = "0.1"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 moka = { version = "0.12", features = ["future"] }
-rusqlite = { version = "0.36", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1"
 zstd = "0.13"
 flate2 = "1"
 brotli = "7"
-arrow = "54"
-parquet = { version = "54", features = ["zstd", "snap"] }
+arrow = "60"
+parquet = { version = "60", features = ["zstd", "snap"] }
 axum = { version = "0.8", features = ["ws"] }
 rust-embed = "8"
 clap = { version = "4", features = ["derive"] }
@@ -50,6 +50,7 @@ rustls = "0.23"
 tempfile = "3"
 regex = "1"
 getrandom = "0.3"
+fs2 = "0.4"
 dirs = "6"
 tower-service = "0.3"
 

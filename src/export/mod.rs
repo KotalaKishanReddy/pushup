@@ -49,12 +49,16 @@ pub struct ExportConfig {
     pub source: ExportSource,
     pub body_mode: BodyMode,
     pub redact_headers: Vec<String>,
+    /// Fail the export (leaving any previous output untouched) when a
+    /// referenced CAS body is missing or unreadable.
+    pub strict: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct ExportStats {
     pub rows_exported: usize,
     pub row_groups_flushed: usize,
+    pub bodies_unreadable: usize,
 }
 
 /// Builds the 20-column Arrow `Schema` with `schema_version = "3"` metadata.
@@ -165,9 +169,16 @@ impl ParquetExporter {
             .filter(|h| !h.is_empty())
             .collect();
 
+        // One read snapshot for the whole export: rows inserted or deleted
+        // after the first chunk read do not leak into (or vanish from) it.
+        let snapshot_conn = Connection::open(storage.db_path())?;
+        configure_connection(&snapshot_conn)?;
+        snapshot_conn.execute_batch("BEGIN;")?;
+
         if matches!(cfg.source, ExportSource::Proxy | ExportSource::All) {
             Self::export_table(
                 storage,
+                &snapshot_conn,
                 &lease_id,
                 true,
                 cfg.body_mode,
@@ -180,6 +191,7 @@ impl ParquetExporter {
         if matches!(cfg.source, ExportSource::Fuzzer | ExportSource::All) {
             Self::export_table(
                 storage,
+                &snapshot_conn,
                 &lease_id,
                 false,
                 cfg.body_mode,
@@ -188,6 +200,20 @@ impl ParquetExporter {
                 &mut writer,
                 &mut stats,
             )?;
+        }
+        snapshot_conn.execute_batch("COMMIT;")?;
+
+        if cfg.strict && stats.bodies_unreadable > 0 {
+            return Err(format!(
+                "strict export aborted: {} referenced bod{} unreadable",
+                stats.bodies_unreadable,
+                if stats.bodies_unreadable == 1 {
+                    "y is"
+                } else {
+                    "ies are"
+                }
+            )
+            .into());
         }
 
         writer.close()?;
@@ -217,6 +243,7 @@ impl ParquetExporter {
             "row_groups_flushed": stats.row_groups_flushed,
             "parquet_blake3": parquet_blake3,
             "redacted_headers": redact_set,
+            "bodies_unreadable": stats.bodies_unreadable,
         });
         let mut manifest_tmp = tempfile::NamedTempFile::new_in(parent)?;
         manifest_tmp.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
@@ -238,6 +265,7 @@ impl ParquetExporter {
     #[allow(clippy::too_many_arguments)]
     fn export_table(
         storage: &StorageEngine,
+        conn: &Connection,
         lease_id: &str,
         is_proxy: bool,
         body_mode: BodyMode,
@@ -246,8 +274,6 @@ impl ParquetExporter {
         writer: &mut ArrowWriter<File>,
         stats: &mut ExportStats,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let conn = Connection::open(storage.db_path())?;
-        configure_connection(&conn)?;
         let mut last_id = 0i64;
         loop {
             storage.upsert_export_lease(
@@ -255,7 +281,7 @@ impl ParquetExporter {
                 crate::storage::gc::current_time_ms() + EXPORT_LEASE_TTL_MS,
             )?;
 
-            let mut chunk = Self::fetch_chunk(&conn, is_proxy, last_id)?;
+            let mut chunk = Self::fetch_chunk(conn, is_proxy, last_id)?;
             if chunk.is_empty() {
                 break;
             }
@@ -292,6 +318,14 @@ impl ParquetExporter {
                     let req_body = load_body_opt(storage, row.req_blob_hash.as_deref(), body_mode);
                     let resp_body =
                         load_body_opt(storage, row.resp_blob_hash.as_deref(), body_mode);
+                    if body_mode != BodyMode::HashOnly {
+                        if row.req_blob_hash.is_some() && req_body.is_none() {
+                            stats.bodies_unreadable += 1;
+                        }
+                        if row.resp_blob_hash.is_some() && resp_body.is_none() {
+                            stats.bodies_unreadable += 1;
+                        }
+                    }
                     let row_bytes = req_body.as_ref().map_or(0, Vec::len)
                         + resp_body.as_ref().map_or(0, Vec::len);
 
@@ -594,6 +628,7 @@ mod tests {
                 source: ExportSource::All,
                 body_mode: BodyMode::Preview,
                 redact_headers: vec![],
+                strict: false,
             },
         )
         .unwrap();

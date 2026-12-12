@@ -68,6 +68,7 @@ async fn end_to_end_fts5_search_and_parquet_export() {
             source: ExportSource::All,
             body_mode: BodyMode::Preview,
             redact_headers: vec![],
+            strict: false,
         },
     )
     .unwrap();
@@ -411,6 +412,7 @@ async fn parquet_export_redacts_headers_and_writes_manifest() {
         source: ExportSource::Proxy,
         body_mode: BodyMode::HashOnly,
         redact_headers: vec!["authorization".to_owned(), "set-cookie".to_owned()],
+        strict: false,
     };
     let stats = ParquetExporter::export(&engine, &out, &cfg).unwrap();
     assert_eq!(stats.rows_exported, 1);

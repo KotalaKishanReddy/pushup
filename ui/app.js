@@ -411,6 +411,9 @@ async function connectWebSocket() {
           tbody.deleteRow(tbody.rows.length - 1);
         }
       }
+    } else if (msg.type === 'resync') {
+      loadHistory(currentCursor);
+      loadIntercept();
     } else if (msg.type === 'intercept_pending') {
       loadIntercept();
     } else if (msg.type === 'intercept_overflow') {
